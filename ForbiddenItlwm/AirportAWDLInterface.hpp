@@ -27,6 +27,7 @@ public:
     // Caller retains this interface and holds the shared controller gate.
     // The copy owns every byte and does not activate the native transport.
     IOReturn copyFrameConfiguration(FrameConfiguration*);
+    bool copyFrameAddress(uint8_t *);
     void observeDataFrame(const uint8_t*, size_t);
     void acceptNativeRequests();
     // -itlpeercache (AWDLPeerCache.hpp): post the chip's indications for the cache requests IO80211 sent, then ask
@@ -38,7 +39,8 @@ public:
     // Under the shared gate. Completes accepted packets and reports whether work remains.
     bool serviceTransmit();
     // Under the shared gate. Prepared TLVs for a master indication frame, if any.
-    bool copyMasterIndication(uint8_t *, size_t, size_t *, const uint8_t *execSlots = nullptr);
+    bool copyMasterIndication(uint8_t *, size_t, size_t *, const uint8_t *execSlots = nullptr,
+                              uint8_t iwmChannel = 0);
     bool hasMasterIndication() const { return masterIndicationLength != 0; }
     // -itlawdlumi: macOS's one-shot unicast MI (setAWDL_OOB_REQUEST), taken once by the sync builder.
     bool takeUnicastMI(uint8_t *output, size_t capacity, size_t *written, uint8_t peer[6], uint64_t nowUS,
@@ -251,7 +253,7 @@ private:
     unsigned masterIndicationUpdates = 0, masterIndicationRejected = 0;
     // the latest unicast MI request (one slot; a newer request replaces an unsent one).
     bool buildMITLVs(const uint8_t *mi, size_t miLength, uint8_t *output, size_t capacity, size_t *written,
-                     const uint8_t *execSlots);
+                      const uint8_t *execSlots, uint8_t iwmChannel = 0);
     void storeUnicastMI(const apple80211_awdl_oob_request *);
     void publishUnicastMI();
     uint8_t umiBody[0x4b0] = {};

@@ -125,6 +125,30 @@
 #include <net80211/ieee80211_priv.h>
 #include "rs.h"
 
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+#include <AWDLIwmTx.hpp>
+
+extern IOReturn itlAWDLIwmBuildSyncProbe(IOEthernetController *, mbuf_t *, uint64_t, uint8_t);
+extern IOReturn itlAWDLIwmBuildRocSync(IOEthernetController *, mbuf_t *, uint64_t, uint8_t, uint64_t,
+                                       uint8_t, uint8_t, const uint8_t *);
+extern IOReturn itlAWDLBuildTransmit(IOEthernetController *, mbuf_t *);
+extern bool itlAWDLServiceTransmit(IOEthernetController *);
+
+namespace {
+constexpr int kIwmAwdlTxQueue = IWM_DQA_INJECT_MONITOR_QUEUE;
+constexpr int kIwmAwdlTxWindow = 8;
+constexpr uint64_t kIwmAwdlTxTimeoutUS = 2000000;
+
+uint64_t iwmAwdlTxUptimeUS()
+{
+    uint64_t uptime, ns;
+    clock_get_uptime(&uptime);
+    absolutetime_to_nanoseconds(uptime, &ns);
+    return ns / 1000;
+}
+}
+#endif
+
 #ifdef IWM_DEBUG
 int iwm_debug = 1;
 #endif
@@ -223,6 +247,10 @@ iwm_init_channel_map(struct iwm_softc *sc, const uint16_t * const nvm_ch_flags,
         if (ch_idx >= IWM_NUM_2GHZ_CHANNELS &&
             !data->sku_cap_band_52GHz_enable)
             ch_flags &= ~IWM_NVM_CHANNEL_VALID;
+
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+        sc->sc_awdl_nvm_flags[nvm_channels[ch_idx]] = ch_flags;
+#endif
         
         if (!(ch_flags & IWM_NVM_CHANNEL_VALID))
             continue;
@@ -1522,6 +1550,20 @@ iwm_rx_tx_cmd(struct iwm_softc *sc, struct iwm_rx_packet *pkt,
     if (sizeof(*tx_resp) + sizeof(ssn) +
         tx_resp->frame_count * sizeof(struct iwm_agg_tx_status) > len)
         return;
+
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+    if (qid == IWM_DQA_AUX_QUEUE && awdlRocTxEnabled) {
+        if (tx_resp->frame_count == 1)
+            iwm_awdl_roc_tx_complete(tx_resp, cmd_hdr->idx);
+        return;
+    }
+    // This queue never updates the AP's watchdog or rate-control state.
+    if (qid == kIwmAwdlTxQueue && awdlTx.generation == sc->sc_generation) {
+        if (tx_resp->frame_count == 1)
+            iwm_awdl_tx_complete(sc, tx_resp, cmd_hdr->idx);
+        return;
+    }
+#endif
     
     sc->sc_tx_timer[qid] = 0;
     
@@ -1679,7 +1721,8 @@ iwm_tx_fill_cmd(struct iwm_softc *sc, struct iwm_node *in,
 
 #define TB0_SIZE 20
 int ItlIwm::
-iwm_tx(struct iwm_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac)
+iwm_tx(struct iwm_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac,
+       int awdlRateIndex, uint8_t awdlAntenna, uint32_t rocLifetime)
 {
     struct ieee80211com *ic = &sc->sc_ic;
     struct iwm_node *in = (struct iwm_node *)ni;
@@ -1702,6 +1745,7 @@ iwm_tx(struct iwm_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac)
     int rtsthres = ic->ic_rtsthreshold;
     int qid;
     uint16_t len, tb1_len;
+    const bool awdl = awdlRateIndex >= 0;
     
     wh = mtod(m, struct ieee80211_frame *);
     type = wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK;
@@ -1730,12 +1774,16 @@ iwm_tx(struct iwm_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac)
      * client mode; the firmware's station table contains only one entry
      * which represents our access point.
      */
-    if (isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_DQA_SUPPORT))
+    if (rocLifetime)
+        qid = IWM_DQA_AUX_QUEUE;
+    else if (awdl)
+        qid = IWM_DQA_INJECT_MONITOR_QUEUE;
+    else if (isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_DQA_SUPPORT))
         qid = IWM_DQA_MIN_MGMT_QUEUE + ac;
     else
         qid = ac;
     
-    if (hasqos) {
+    if (!awdl && hasqos) {
         struct ieee80211_tx_ba *ba;
         uint16_t qos = ieee80211_get_qos(wh);
         int qostid = qos & IEEE80211_QOS_TID;
@@ -1780,7 +1828,20 @@ iwm_tx(struct iwm_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac)
     tx = (struct iwm_tx_cmd *)cmd->data;
     memset(tx, 0, sizeof(*tx));
     
-    rinfo = iwm_tx_fill_cmd(sc, in, wh, tx);
+    if (awdl) {
+        rinfo = &iwl_rates[awdlRateIndex];
+        tx->rate_n_flags = htole32((uint32_t(awdlAntenna) << IWM_RATE_MCS_ANT_POS) |
+                                  iwl_mvm_mac80211_idx_to_hwrate(awdlRateIndex));
+        tx->rts_retry_limit = IWM_RTS_DFAULT_RETRY_LIMIT;
+        tx->data_retry_limit = type == IEEE80211_FC0_TYPE_DATA ? 10 : IWM_MGMT_DFAULT_RETRY_LIMIT;
+        if (rocLifetime) {
+            tx->rts_retry_limit = 1;
+            tx->data_retry_limit = type == IEEE80211_FC0_TYPE_DATA &&
+                !IEEE80211_IS_MULTICAST(wh->i_addr1) ? ItlAWDL::iwmRocUnicastRetryLimit : 1;
+        }
+    } else {
+        rinfo = iwm_tx_fill_cmd(sc, in, wh, tx);
+    }
     
 #if NBPFILTER > 0
     if (sc->sc_drvbpf != NULL) {
@@ -1830,7 +1891,7 @@ iwm_tx(struct iwm_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac)
     if (!IEEE80211_IS_MULTICAST(wh->i_addr1))
         flags |= IWM_TX_CMD_FLG_ACK;
     
-    if (type == IEEE80211_FC0_TYPE_DATA &&
+    if (!awdl && type == IEEE80211_FC0_TYPE_DATA &&
         !IEEE80211_IS_MULTICAST(wh->i_addr1) &&
         (totlen + IEEE80211_CRC_LEN > rtsthres ||
          (ic->ic_flags & IEEE80211_F_USEPROT)))
@@ -1849,7 +1910,7 @@ iwm_tx(struct iwm_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac)
         flags |= (IWM_TX_CMD_FLG_ACK | IWM_TX_CMD_FLG_BAR);
     }
     
-    tx->sta_id = IWM_STATION_ID;
+    tx->sta_id = rocLifetime ? IWM_AUX_STA_ID : awdl ? IWM_MONITOR_STA_ID : IWM_STATION_ID;
     
     if (type == IEEE80211_FC0_TYPE_MGT) {
         if (subtype == IEEE80211_FC0_SUBTYPE_ASSOC_REQ ||
@@ -1876,7 +1937,8 @@ iwm_tx(struct iwm_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac)
     
     tx->len = htole16(totlen);
     tx->tid_tspec = tid;
-    tx->life_time = htole32(IWM_TX_CMD_LIFE_TIME_INFINITE);
+    tx->life_time = htole32(rocLifetime ? rocLifetime :
+        awdl ? IWM_TX_CMD_LIFE_TIME_PROBE_RESP : IWM_TX_CMD_LIFE_TIME_INFINITE);
     
     /* Set physical address of "scratch area". */
     tx->dram_lsb_ptr = htole32(data->scratch_paddr);
@@ -1908,7 +1970,7 @@ iwm_tx(struct iwm_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac)
     }
     
     flags |= (iwm_coex_tx_prio(sc, wh, ac) << IWM_TX_CMD_FLG_BT_PRIO_POS);
-    if (!hasqos)
+    if ((!awdl || rocLifetime) && !hasqos)
         flags |= IWM_TX_CMD_FLG_SEQ_CTL;
     
     tx->tx_flags |= htole32(flags);
@@ -1920,6 +1982,12 @@ iwm_tx(struct iwm_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac)
         mbuf_freem(m);
         return ENOMEM;
     }
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+    if (rocLifetime && !iwm_awdl_roc_may_tx(rocLifetime)) {
+        mbuf_freem(m);
+        return EAGAIN;
+    }
+#endif
     data->m = m;
     data->in = in;
     data->txmcs = ni->ni_txmcs;
@@ -1968,19 +2036,24 @@ iwm_tx(struct iwm_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac)
     
     /* Kick TX ring. */
     ring->cur = (ring->cur + 1) % IWM_TX_RING_COUNT;
-    IWM_WRITE(sc, IWM_HBUS_TARG_WRPTR, ring->qid << 8 | ring->cur);
+    if (!rocLifetime)
+        IWM_WRITE(sc, IWM_HBUS_TARG_WRPTR, ring->qid << 8 | ring->cur);
     
     /* Mark TX ring as full if we reach a certain threshold. */
-    if (++ring->queued > IWM_TX_RING_HIMARK) {
+    if (++ring->queued > IWM_TX_RING_HIMARK && !awdl) {
 //        XYLog("%s qid=%d sc->qfullmsk is FULL ring->cur=%d ring->queued=%d\n", __FUNCTION__, ring->qid, ring->cur, ring->queued);
         sc->qfullmsk |= 1 << ring->qid;
     }
+    if (rocLifetime) {
+        OSSynchronizeIO();
+        IWM_WRITE(sc, IWM_HBUS_TARG_WRPTR, ring->qid << 8 | ring->cur);
+    }
     
-    if (ic->ic_if.if_flags & IFF_UP)
+    if (!awdl && (ic->ic_if.if_flags & IFF_UP))
         sc->sc_tx_timer[ring->qid] = 15;
     
 #ifdef AIRPORT_WCL
-    if (type == IEEE80211_FC0_TYPE_DATA && !(subtype & IEEE80211_FC0_SUBTYPE_NODATA))
+    if (!awdl && type == IEEE80211_FC0_TYPE_DATA && !(subtype & IEEE80211_FC0_SUBTYPE_NODATA))
         ++ic->ic_wcl_tx_packets[trafficAC];
 #endif
     return 0;
@@ -1997,9 +2070,11 @@ iwm_update_sched(struct iwm_softc *sc, int qid, int cur, uint8_t sta_id, uint16_
     struct iwm_agn_scd_bc_tbl *scd_bc_tbl;
     uint8_t sec_ctl = 0;
     uint16_t bc_ent;
-    struct iwm_tx_ring *txq = &sc->txq[qid];
-    iwm_tx_cmd *tx = (struct iwm_tx_cmd *)txq->cmd;
-    sec_ctl = tx->sec_ctl;
+    if (sta_id != IWM_MONITOR_STA_ID && sta_id != IWM_AUX_STA_ID) {
+        struct iwm_tx_ring *txq = &sc->txq[qid];
+        iwm_tx_cmd *tx = (struct iwm_tx_cmd *)txq->cmd;
+        sec_ctl = tx->sec_ctl;
+    }
 
     scd_bc_tbl = (struct iwm_agn_scd_bc_tbl *)sc->sched_dma.vaddr;
     len += (IWM_TX_CRC_SIZE + IWM_TX_DELIMITER_SIZE);
@@ -2017,7 +2092,7 @@ iwm_update_sched(struct iwm_softc *sc, int qid, int cur, uint8_t sta_id, uint16_
     }
 
     len = howmany(len, 4);
-    bc_ent = htole16(len | (IWM_STATION_ID << 12));
+    bc_ent = htole16(len | (sta_id << 12));
     scd_bc_tbl[qid].tfd_offset[cur] = bc_ent;
     if (cur < IWM_TFD_QUEUE_SIZE_BC_DUP) {
         scd_bc_tbl[qid].tfd_offset[IWM_TFD_QUEUE_SIZE_MAX + cur] = bc_ent;
@@ -2057,6 +2132,404 @@ iwm_flush_tx_path(struct iwm_softc *sc, int tfd_queue_msk)
         XYLog("%s: Flushing tx queue failed: %d\n", DEVNAME(sc), err);
     return err;
 }
+
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+// Queue/station command order and fixed rates tested on AC3168 by watson-a
+// (ForbiddenItlwm-3168, iwm-awdl-3168). This path uses iwm's DMA builder.
+int ItlIwm::
+iwm_awdl_tx_setup(struct iwm_softc *sc, uint32_t macIdAndColor)
+{
+    const int generation = sc->sc_generation;
+    const unsigned epoch = awdlEpoch;
+    const auto live = [&] {
+        return epoch == awdlEpoch && generation == sc->sc_generation && !awdlBlocked && !dmaDetaching;
+    };
+    auto &ring = sc->txq[kIwmAwdlTxQueue];
+    if (!live() || !isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_DQA_SUPPORT) ||
+        sc->sc_ic.ic_opmode != IEEE80211_M_STA || sc->sc_ic.ic_state != IEEE80211_S_RUN ||
+        !ring.desc || !ring.cmd || ring.queued || awdlTx.generation == generation)
+        return EBUSY;
+
+    awdlTx.staResult = 0;
+    if (!iwm_nic_lock(sc)) {
+        awdlTx.queueResult = EBUSY;
+        return EBUSY;
+    }
+    const int queueErr = iwm_enable_txq(sc, IWM_MONITOR_STA_ID, kIwmAwdlTxQueue,
+                                       IWM_TX_FIFO_BE, 0, IWM_MAX_TID_COUNT, 0);
+    if (epoch == awdlEpoch && generation == sc->sc_generation && !dmaDetaching)
+        iwm_nic_unlock(sc);
+    if (!live())
+        return ECANCELED;
+    awdlTx.queueResult = queueErr;
+    if (queueErr)
+        return queueErr;
+
+    struct iwm_add_sta_cmd cmd{};
+    cmd.sta_id = IWM_MONITOR_STA_ID;
+    cmd.mac_id_n_color = htole32(macIdAndColor);
+    cmd.tfd_queue_msk = htole32(1U << kIwmAwdlTxQueue);
+    cmd.tid_disable_tx = htole16(0xffff);
+    cmd.station_flags = htole32(IWM_STA_FLG_FAT_EN_20MHZ | IWM_STA_FLG_MIMO_EN_SISO);
+    cmd.station_flags_msk = htole32(IWM_STA_FLG_FAT_EN_MSK | IWM_STA_FLG_MIMO_EN_MSK);
+    const bool haveStaType = isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_STA_TYPE);
+    if (haveStaType)
+        cmd.station_type = IWM_STA_GENERAL_PURPOSE;
+    uint32_t status = IWM_ADD_STA_SUCCESS;
+    int err = iwm_send_cmd_pdu_status(sc, IWM_ADD_STA,
+        haveStaType ? sizeof(cmd) : sizeof(struct iwm_add_sta_cmd_v7), &cmd, &status);
+    if (!live())
+        return ECANCELED;
+    if (!err && (status & IWM_ADD_STA_STATUS_MASK) != IWM_ADD_STA_SUCCESS)
+        err = EIO;
+    awdlTx.staResult = err;
+    if (err) {
+        // The queue already names this station. Recovery resets both if ADD failed.
+        return err;
+    }
+    awdlTx.generation = generation;
+    awdlTx.ready = true;
+    return 0;
+}
+
+int ItlIwm::
+iwm_awdl_tx_teardown(struct iwm_softc *sc)
+{
+    const int generation = sc->sc_generation;
+    const unsigned epoch = awdlEpoch;
+    const auto live = [&] {
+        return epoch == awdlEpoch && generation == sc->sc_generation && !awdlBlocked && !dmaDetaching;
+    };
+    if (!awdlTx.ready || awdlTx.generation != generation)
+        return 0;
+    if (!live())
+        return ECANCELED;
+    awdlTx.ready = false;
+    int err = iwm_flush_tx_path(sc, 1U << kIwmAwdlTxQueue);
+    if (!live())
+        return ECANCELED;
+    if (err)
+        return err;
+
+    // Disable the queue while its station still exists. Reversing these two
+    // commands caused firmware assert 0x219F in the AC3168 tests.
+    struct iwm_scd_txq_cfg_cmd queue{};
+    queue.scd_queue = kIwmAwdlTxQueue;
+    queue.enable = IWM_SCD_CFG_DISABLE_QUEUE;
+    queue.sta_id = IWM_MONITOR_STA_ID;
+    queue.tid = IWM_MAX_TID_COUNT;
+    err = iwm_send_cmd_pdu(sc, IWM_SCD_QUEUE_CFG, 0, sizeof(queue), &queue);
+    if (!live())
+        return ECANCELED;
+    if (err)
+        return err;
+
+    struct iwm_rm_sta_cmd station{};
+    station.sta_id = IWM_MONITOR_STA_ID;
+    err = iwm_send_cmd_pdu(sc, IWM_REMOVE_STA, 0, sizeof(station), &station);
+    if (!live())
+        return ECANCELED;
+    if (err)
+        return err;
+
+    iwm_reset_tx_ring(sc, &sc->txq[kIwmAwdlTxQueue]);
+    iwm_awdl_tx_reset();
+    return 0;
+}
+
+void ItlIwm::
+iwm_awdl_tx_reset()
+{
+    awdlTx.ready = false;
+    awdlTx.halted = false;
+    awdlTx.generation = -1;
+    awdlTx.lastProgress = 0;
+    awdlTx.lastSync = 0;
+    awdlTx.lastData = 0;
+}
+
+int ItlIwm::
+iwm_awdl_tx_submit(struct iwm_softc *sc, mbuf_t packet, const uint8_t *address)
+{
+    auto *bss = sc->sc_ic.ic_bss;
+    auto &ring = sc->txq[kIwmAwdlTxQueue];
+    if (dmaDetaching || !bss || !bss->ni_chan || bss->ni_chan == IEEE80211_CHAN_ANYC ||
+        ring.queued >= kIwmAwdlTxWindow || mbuf_next(packet) || mbuf_len(packet) > MCLBYTES ||
+        mbuf_pkthdr_len(packet) != mbuf_len(packet)) {
+        mbuf_freem(packet);
+        return ENOBUFS;
+    }
+    const auto kind = ItlAWDL::classifyIwmTx(static_cast<const uint8_t *>(mbuf_data(packet)),
+                                           mbuf_len(packet), address);
+    const uint8_t preferred = IEEE80211_IS_CHAN_2GHZ(bss->ni_chan) && !iwm_coex_is_shared_ant_avail(sc)
+        ? sc->non_shared_ant : 0;
+    const uint8_t antenna = ItlAWDL::iwmTxAntenna(iwm_fw_valid_tx_ant(sc), preferred);
+    const unsigned rate = ItlAWDL::iwmTxLegacyMbps(kind);
+    if (!rate || !antenna) {
+        mbuf_freem(packet);
+        return EINVAL;
+    }
+
+    // Legacy OFDM is single stream. Do not ask the AP's firmware link table
+    // to supply an AWDL peer's rate or change the native sequence number.
+    const int rateIndex = rate == 24 ? IWL_RATE_24M_INDEX : IWL_RATE_6M_INDEX;
+    auto *node = ieee80211_ref_node(bss);
+    const bool empty = ring.queued == 0;
+    const int err = iwm_tx(sc, packet, node, EDCA_AC_BE, rateIndex, antenna);
+    if (err) {
+        ieee80211_release_node(&sc->sc_ic, node);
+        return err;
+    }
+    awdlTx.antenna = antenna;
+    awdlTx.rate = rate;
+    if (empty)
+        awdlTx.lastProgress = iwmAwdlTxUptimeUS();
+    if (kind == ItlAWDL::IwmTxFrame::Action) {
+        ++awdlTx.submitted;
+    } else {
+        ++awdlTx.data;
+        awdlTx.lastData = iwmAwdlTxUptimeUS();
+    }
+    return 0;
+}
+
+void ItlIwm::
+iwm_awdl_tx_complete(struct iwm_softc *sc, struct iwm_tx_resp *response, uint8_t index)
+{
+    auto &ring = sc->txq[kIwmAwdlTxQueue];
+    const int next = IWM_AGG_SSN_TO_TXQ_IDX(iwm_get_scd_ssn(response));
+    if (next == ring.tail || !iwm_txq_advance_valid(&ring, next))
+        return;
+
+    const uint32_t status = le16toh(iwl_mvm_get_agg_status(sc, response)->status) & IWM_TX_STATUS_MSK;
+    const bool ok = status == IWM_TX_STATUS_SUCCESS || status == IWM_TX_STATUS_DIRECT_DONE;
+    awdlTx.lastStatus = status;
+    while (ring.tail != next) {
+        const int slot = ring.tail;
+        auto &entry = ring.data[slot];
+        ring.tail = (slot + 1) % IWM_TX_RING_COUNT;
+        if (!entry.m)
+            continue;
+        if (slot != index) {
+            // The scheduler reclaimed this entry without its own status.
+            ++awdlTx.noStatus;
+        } else if (ieee80211_is_data(entry.fc)) {
+            ++(ok ? awdlTx.dataOK : awdlTx.dataFailed);
+        } else {
+            ++(ok ? awdlTx.ok : awdlTx.failed);
+        }
+        --ring.queued;
+        iwm_reset_sched(sc, ring.qid, slot, IWM_MONITOR_STA_ID);
+        iwm_txd_done(sc, &entry);
+    }
+    awdlTx.lastProgress = ring.queued ? iwmAwdlTxUptimeUS() : 0;
+}
+
+void ItlIwm::
+iwm_awdl_roc_tx_complete(struct iwm_tx_resp *response, uint8_t index)
+{
+    auto &ring = com.txq[IWM_DQA_AUX_QUEUE];
+    const unsigned next = IWM_AGG_SSN_TO_TXQ_IDX(iwm_get_scd_ssn(response));
+    if (!awdlRocTx.owned || awdlRocTx.generation != com.sc_generation ||
+        !ItlIwmAWDL::rocTxCompletionMatches(index, awdlRocTx.slotIndex, ring.cur, ring.tail, next, ring.queued) ||
+        !ring.data[index].m)
+        return;
+
+    const uint16_t rawStatus = le16toh(iwl_mvm_get_agg_status(&com, response)->status);
+    const unsigned status = ItlAWDL::iwmTxResponseStatus(rawStatus);
+    awdlRocTx.lastRawStatus = rawStatus;
+    awdlRocTx.lastTryCount = uint8_t(ItlAWDL::iwmTxResponseTryCount(rawStatus));
+    awdlRocTx.lastStatus = status;
+    const uint16_t planSlotBit = ItlIwmAWDL::rocTxPlanSlotBit(awdlRocTx.ownedPlanSlot);
+    if (status == IWM_TX_STATUS_SUCCESS && awdlRocTx.expectsAck) {
+        ++awdlRocTx.acked;
+        awdlRocTx.ackedPlanSlots |= planSlotBit;
+        if (awdlRocTx.data)
+            ++awdlRocTx.dataAcked;
+    } else if (status == IWM_TX_STATUS_SUCCESS || status == IWM_TX_STATUS_DIRECT_DONE) {
+        ++awdlRocTx.done;
+    } else {
+        ++awdlRocTx.failed;
+        awdlRocTx.failedPlanSlots |= planSlotBit;
+    }
+    awdlRocTx.owned = false;
+    --ring.queued;
+    ring.tail = next;
+    iwm_reset_sched(&com, ring.qid, index, IWM_AUX_STA_ID);
+    iwm_txd_done(&com, &ring.data[index]);
+    getMainCommandGate()->commandWakeup(&awdlRocTx);
+}
+
+void ItlIwm::
+iwm_awdl_roc_tx_tick(uint64_t now)
+{
+    constexpr uint32_t maxLifetime = ItlAWDL::iwmRocUnicastLifetimeUS;
+    constexpr unsigned framesPerSlot = 16;
+    auto &ring = com.txq[IWM_DQA_AUX_QUEUE];
+    if (!awdlRocTx.planSlotTxAllowed)
+        awdlRocTx.gateMask |= ItlIwmAWDL::rocTxGatePlanSlot;
+    if (awdlRocTx.owned || ring.queued || awdlRocTx.inWindow >= framesPerSlot ||
+        !ring.desc || !ring.cmd) {
+        awdlRocTx.gateMask |= ItlIwmAWDL::rocTxGateRingBusy;
+        return;
+    }
+    if (!iwm_awdl_roc_may_tx(maxLifetime))
+        return;
+    unsigned preferred = 0;
+    if (awdlRocTxChannel == 6 && !iwm_coex_is_shared_ant_avail(&com))
+        preferred = com.non_shared_ant;
+    const uint8_t antenna = ItlAWDL::iwmTxAntenna(iwm_fw_valid_tx_ant(&com), preferred);
+    if (!antenna) {
+        awdlRocTx.gateMask |= ItlIwmAWDL::rocTxGateAntenna;
+        return;
+    }
+
+    mbuf_t packet = nullptr;
+    IOReturn result;
+    if (!awdlRocTx.syncSubmitted) {
+        result = itlAWDLIwmBuildRocSync(getController(), &packet, now, awdlRocTxChannel, awdlRocTx.epoch,
+                                        awdlRocTxFirst, awdlRocTxSecond,
+                                        awdlRocPlanEnabled ? awdlRocTxPlan : nullptr);
+    } else {
+        (void)itlAWDLServiceTransmit(getController());
+        result = itlAWDLBuildTransmit(getController(), &packet);
+    }
+    if (result != kIOReturnSuccess || !packet) {
+        awdlRocTx.gateMask |= ItlIwmAWDL::rocTxGateBuild;
+        if (packet)
+            mbuf_freem(packet);
+        return;
+    }
+    const size_t length = mbuf_len(packet);
+    const auto *frame = static_cast<const uint8_t *>(mbuf_data(packet));
+    const auto kind = ItlAWDL::classifyIwmTx(frame, length, com.sc_awdl_addr);
+    if (mbuf_next(packet) || length != mbuf_pkthdr_len(packet) || length > MCLBYTES ||
+        kind == ItlAWDL::IwmTxFrame::Invalid || (!awdlRocTx.syncSubmitted && kind != ItlAWDL::IwmTxFrame::Action)) {
+        ++awdlRocTx.failed;
+        awdlRocTx.gateMask |= ItlIwmAWDL::rocTxGateFrame;
+        mbuf_freem(packet);
+        return;
+    }
+    const bool data = kind != ItlAWDL::IwmTxFrame::Action;
+    const unsigned rateMbps = ItlAWDL::iwmTxLegacyMbps(kind, awdlRocRate24);
+    if (!rateMbps) {
+        ++awdlRocTx.failed;
+        awdlRocTx.gateMask |= ItlIwmAWDL::rocTxGateRate;
+        mbuf_freem(packet);
+        return;
+    }
+    const uint32_t lifetime = kind == ItlAWDL::IwmTxFrame::UnicastData
+        ? ItlAWDL::iwmRocUnicastLifetimeUS : ItlAWDL::iwmRocOtherLifetimeUS;
+    const int rateIndex = rateMbps == 24 ? IWL_RATE_24M_INDEX : IWL_RATE_6M_INDEX;
+    awdlRocTx.generation = com.sc_generation;
+    awdlRocTx.slotIndex = ring.cur;
+    awdlRocTx.data = data;
+    awdlRocTx.expectsAck = !(frame[4] & 1);
+    awdlRocTx.ownedPlanSlot = awdlRocTx.planSlot;
+    awdlRocTx.ownedChannel = awdlRocTxChannel;
+    awdlRocTx.ownedKind = uint8_t(kind);
+    awdlRocTx.owned = true; // Publish ownership before ringing the device doorbell.
+    auto *node = ieee80211_ref_node(com.sc_ic.ic_bss);
+    if (iwm_tx(&com, packet, node, EDCA_AC_BE, rateIndex, antenna, lifetime)) {
+        awdlRocTx.owned = false;
+        ++awdlRocTx.failed;
+        awdlRocTx.gateMask |= ItlIwmAWDL::rocTxGateEnqueue;
+        ieee80211_release_node(&com.sc_ic, node);
+        return;
+    }
+    awdlRocTx.rateMbps = rateMbps;
+    ++awdlRocTx.inWindow;
+    ++awdlRocTx.submitted;
+    awdlRocTx.lastSubmittedPlanSlot = awdlRocTx.ownedPlanSlot;
+    awdlRocTx.lastSubmittedChannel = awdlRocTx.ownedChannel;
+    awdlRocTx.lastSubmittedKind = awdlRocTx.ownedKind;
+    awdlRocTx.lastSubmittedExpectsAck = awdlRocTx.expectsAck;
+    awdlRocTx.submittedPlanSlots |= ItlIwmAWDL::rocTxPlanSlotBit(awdlRocTx.ownedPlanSlot);
+    if (data) {
+        ++awdlRocTx.dataSubmitted;
+        awdlRocTx.dataSubmittedPlanSlots |= ItlIwmAWDL::rocTxPlanSlotBit(awdlRocTx.ownedPlanSlot);
+    }
+    else
+        awdlRocTx.syncSubmitted = true;
+}
+
+int ItlIwm::
+iwm_awdl_tx_tick(struct iwm_softc *sc, uint8_t channel, const uint8_t *address)
+{
+    if (!awdlTx.ready || awdlTx.halted || awdlTx.generation != sc->sc_generation || dmaDetaching)
+        return 0;
+    auto &ring = sc->txq[kIwmAwdlTxQueue];
+    const uint64_t now = iwmAwdlTxUptimeUS();
+    if (ring.queued && awdlTx.lastProgress && now - awdlTx.lastProgress >= kIwmAwdlTxTimeoutUS) {
+        awdlTx.halted = true;
+        ++awdlTx.stuck;
+        return ETIMEDOUT;
+    }
+    if (!channel || iwm_awdl_station_channel() != channel) {
+        ++awdlTx.refusedChannel;
+        return 0;
+    }
+    if (!iwm_awdl_active(sc))
+        return 0;
+
+    const bool dataActive = awdlTx.lastData && now - awdlTx.lastData < 1000000;
+    const uint64_t syncPeriod = dataActive ? 100000 : 45000;
+    if (ring.queued < kIwmAwdlTxWindow && (!awdlTx.lastSync || now - awdlTx.lastSync >= syncPeriod)) {
+        awdlTx.lastSync = now;
+        mbuf_t packet = nullptr;
+        const auto built = itlAWDLIwmBuildSyncProbe(getController(), &packet, now, channel);
+        awdlTx.buildResult = built;
+        if (built == kIOReturnSuccess && packet) {
+            ++awdlTx.built;
+            if (iwm_awdl_tx_submit(sc, packet, address))
+                ++awdlTx.submitErrors;
+        } else if (packet) {
+            mbuf_freem(packet);
+        }
+    }
+
+    for (unsigned sent = 0; sent < 4 && ring.queued < kIwmAwdlTxWindow; ++sent) {
+        mbuf_t packet = nullptr;
+        const auto built = itlAWDLBuildTransmit(getController(), &packet);
+        if (built != kIOReturnSuccess || !packet) {
+            if (packet)
+                mbuf_freem(packet);
+            break;
+        }
+        if (iwm_awdl_tx_submit(sc, packet, address))
+            ++awdlTx.submitErrors;
+    }
+    (void)itlAWDLServiceTransmit(getController());
+    return 0;
+}
+
+void ItlIwm::
+iwm_awdl_tx_publish()
+{
+    auto *root = getController();
+    if (!root)
+        return;
+    root->setProperty("ITLAWDLCoexTxReady", awdlTx.ready);
+    root->setProperty("ITLAWDLCoexTxHalted", awdlTx.halted);
+    root->setProperty("ITLAWDLCoexQueueResult", awdlTx.queueResult, 32);
+    root->setProperty("ITLAWDLCoexStaResult", awdlTx.staResult, 32);
+    root->setProperty("ITLAWDLCoexTxBuilt", awdlTx.built, 32);
+    root->setProperty("ITLAWDLCoexTxLastBuildResult", awdlTx.buildResult, 32);
+    root->setProperty("ITLAWDLCoexTxSubmitted", awdlTx.submitted, 32);
+    root->setProperty("ITLAWDLCoexTxSubmitErrors", awdlTx.submitErrors, 32);
+    root->setProperty("ITLAWDLCoexTxOK", awdlTx.ok, 32);
+    root->setProperty("ITLAWDLCoexTxFailed", awdlTx.failed, 32);
+    root->setProperty("ITLAWDLCoexTxNoStatus", awdlTx.noStatus, 32);
+    root->setProperty("ITLAWDLCoexTxLastStatus", awdlTx.lastStatus, 32);
+    root->setProperty("ITLAWDLCoexTxStuck", awdlTx.stuck, 32);
+    root->setProperty("ITLAWDLCoexTxRefusedChannel", awdlTx.refusedChannel, 32);
+    root->setProperty("ITLAWDLCoexDataTx", awdlTx.data, 32);
+    root->setProperty("ITLAWDLCoexDataOK", awdlTx.dataOK, 32);
+    root->setProperty("ITLAWDLCoexDataFailed", awdlTx.dataFailed, 32);
+    root->setProperty("ITLAWDLCoexTxRate", awdlTx.rate, 32);
+    root->setProperty("ITLAWDLCoexTxAntenna", awdlTx.antenna, 32);
+}
+#endif
 
 static uint8_t iwm_mvm_mac80211_ac_to_ucode_ac(enum ieee80211_edca_ac ac)
 {
@@ -2618,6 +3091,12 @@ iwm_run_stop(struct iwm_softc *sc)
     int err, i, tid;
     
     splassert(IPL_NET);
+
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+    err = iwm_awdl_leave();
+    if (err)
+        return err;
+#endif
     
     /*
      * Stop Tx/Rx BA sessions now. We cannot rely on the BA task
@@ -3151,8 +3630,13 @@ out:
     if ((sc->sc_flags & IWM_FLAG_SHUTDOWN) == 0) {
         if (err)
             task_add(systq, &sc->init_task);
-        else
+        else {
             sc->sc_newstate(ic, nstate, arg);
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+            if (nstate == IEEE80211_S_RUN)
+                that->iwm_awdl_arm(250);
+#endif
+        }
     }
     //        refcnt_rele_wake(&sc->task_refs);
     splx(s);
@@ -4250,6 +4734,9 @@ iwm_intr(OSObject *arg, IOInterruptEventSource* sender, int count)
 #endif
         
         XYLog("%s: fatal firmware error\n", DEVNAME(sc));
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+        that->iwm_awdl_fault(EIO, true, "firmware-sw-error");
+#endif
         if ((sc->sc_flags & IWM_FLAG_SHUTDOWN) == 0)
             task_add(systq, &sc->init_task);
         rv = 1;
@@ -4260,6 +4747,9 @@ iwm_intr(OSObject *arg, IOInterruptEventSource* sender, int count)
     if (r1 & IWM_CSR_INT_BIT_HW_ERR) {
         handled |= IWM_CSR_INT_BIT_HW_ERR;
         XYLog("%s: hardware error, stopping device \n", DEVNAME(sc));
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+        that->iwm_awdl_fault(EIO, true, "hardware-error");
+#endif
         if ((sc->sc_flags & IWM_FLAG_SHUTDOWN) == 0) {
             sc->sc_flags |= IWM_FLAG_HW_ERR;
             task_add(systq, &sc->init_task);
@@ -4361,6 +4851,9 @@ iwm_intr_msix(OSObject *object, IOInterruptEventSource* sender, int count)
 #endif
         
         XYLog("%s: fatal firmware error\n", DEVNAME(sc));
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+        that->iwm_awdl_fault(EIO, true, "firmware-sw-error");
+#endif
         if ((sc->sc_flags & IWM_FLAG_SHUTDOWN) == 0)
             task_add(systq, &sc->init_task);
         return 1;
@@ -4373,6 +4866,9 @@ iwm_intr_msix(OSObject *object, IOInterruptEventSource* sender, int count)
     
     if (inta_hw & IWM_MSIX_HW_INT_CAUSES_REG_HW_ERR) {
         XYLog("%s: hardware error, stopping device \n", DEVNAME(sc));
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+        that->iwm_awdl_fault(EIO, true, "hardware-error");
+#endif
         if ((sc->sc_flags & IWM_FLAG_SHUTDOWN) == 0) {
             sc->sc_flags |= IWM_FLAG_HW_ERR;
             task_add(systq, &sc->init_task);

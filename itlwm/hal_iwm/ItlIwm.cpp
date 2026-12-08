@@ -13,6 +13,12 @@
 */
 
 #include "ItlIwm.hpp"
+#include <AWDLIwmTx.hpp>
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+#include "IwmAWDLBeacon.hpp"
+extern bool itlAWDLFlag(const char *);
+#endif
+#include "IwmAWDLPolicy.hpp"
 
 #define super ItlHalService
 OSDefineMetaClassAndStructors(ItlIwm, ItlHalService)
@@ -32,6 +38,9 @@ detach(IOPCIDevice *device)
             timeout_del(&that->com.sc_ic.ic_bgscan_timeout);
             that->com.sc_flags |= IWM_FLAG_SHUTDOWN;
             that->com.sc_generation++;
+#if defined(ITL_AWDL_NATIVE)
+            that->iwm_awdl_reset();
+#endif
             pci->setBusMasterEnable(false);
             auto intr = that->com.ih;
             if (intr && intr->intr)
@@ -71,6 +80,20 @@ detach(IOPCIDevice *device)
 bool ItlIwm::
 attach(IOPCIDevice *device)
 {
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+    awdlRxSampleEnabled = false;
+    awdlFaultReason = "none";
+    awdlDataRxPromiscEnabled = false;
+    awdlRocPlanEnabled = awdlRocPlanReady = false;
+    awdlRocHostListenMask = 0;
+    awdlRocListenMask = awdlRocPlanRequestedMask = 0;
+    awdlRocPlanFirst = awdlRocPlanSecond = awdlRocTxFirst = awdlRocTxSecond = 0;
+    memset(awdlRocTxPlan, 0, sizeof(awdlRocTxPlan));
+    awdlRocTxPlanSlots = 0;
+    awdlRocPlanVersion = 0;
+    awdlRocWindowMpdu = awdlRocWindowOtherChannelMpdu = awdlRocWindowBadStatus = 0;
+    awdlRocWindowLastChannel = awdlRocWindowLastStatus = 0;
+#endif
     pci.pa_tag = device;
     pci.workloop = getMainWorkLoop();
 #ifdef AIRPORT_VTD
@@ -83,8 +106,1065 @@ attach(IOPCIDevice *device)
         releaseAll();
         return false;
     }
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+    int argument = 0;
+    if (PE_parse_boot_argn("-itlawdliwm", &argument, sizeof(argument))) {
+        if (!ItlIwmAWDL::target(device->configRead16(kIOPCIConfigVendorID),
+                device->configRead16(kIOPCIConfigDeviceID), device->configRead16(kIOPCIConfigSubSystemVendorID),
+                device->configRead16(kIOPCIConfigSubSystemID)) || !com.sc_fwname ||
+            strcmp(com.sc_fwname, "iwm-9000-46") || strcmp(com.sc_fwver, "46.4e1ceb39.0") || !com.sc_mqrx_supported ||
+            !isset(com.sc_enabled_capa, IWM_UCODE_TLV_CAPA_DQA_SUPPORT)) {
+            getController()->setProperty("ITLAWDLCoexStage", "unsupported-iwm-device");
+        } else if (com.sc_nswq) {
+            task_set(&awdlTask, iwm_awdl_task, this, "iwm_awdl");
+            timeout_set(&awdlTimer, iwm_awdl_timeout, this);
+            awdlEnabled = awdlTimer != nullptr;
+            awdlTxEnabled = awdlEnabled && PE_parse_boot_argn("-itlawdliwmtx", &argument, sizeof(argument));
+            // Promiscuous RX is a separate iwm-only experiment. The tested-set
+            // flag -itlawdlcoexdata defaults on globally, but enabling this
+            // firmware filter by default faulted the AC 9461 during testing.
+            const bool explicitDataRx = PE_parse_boot_argn("-itlawdliwmrxdata", &argument, sizeof(argument)) ||
+                PE_parse_boot_argn("-itlawdldatarx", &argument, sizeof(argument));
+            awdlDataRxPromiscEnabled = ItlIwmAWDL::promiscuousDataRx(awdlEnabled, explicitDataRx);
+            awdlRocEnabled = awdlEnabled && PE_parse_boot_argn("-itlawdliwmroc", &argument, sizeof(argument));
+            awdlRocTxEnabled = awdlRocEnabled && PE_parse_boot_argn("-itlawdliwmroctx", &argument, sizeof(argument));
+            awdlRocPlanEnabled = awdlRocEnabled &&
+                PE_parse_boot_argn("-itlawdliwmrocplan", &argument, sizeof(argument));
+            awdlRocRate24 = awdlRocTxEnabled &&
+                PE_parse_boot_argn("-itlawdliwmrocrate24", &argument, sizeof(argument));
+            awdlRxSampleEnabled = PE_parse_boot_argn("-itlawdliwmrxsample", &argument, sizeof(argument));
+            if (awdlRocEnabled) {
+                if (!awdlTxEnabled && !awdlRocTxEnabled) {
+                    // A leading 's' makes the boot argument unambiguously a string.
+                    char selector[19] = {};
+                    if (PE_parse_boot_argn("itlawdlbeacon", selector, sizeof(selector)) &&
+                        selector[0] == 's' && !selector[17] && !selector[18])
+                        awdlRocBeaconFingerprint = ItlIwmAWDL::beaconFingerprint(selector + 1);
+                }
+                awdlRocBlocked = !isset(com.sc_enabled_capa, IWM_UCODE_TLV_CAPA_HOTSPOT_SUPPORT) ||
+                    !isset(com.sc_enabled_capa, IWM_UCODE_TLV_CAPA_ULTRA_HB_CHANNELS) ||
+                    !isset(com.sc_ucode_api, IWM_UCODE_TLV_API_WIFI_MCC_UPDATE);
+                awdlRoc = {};
+                awdlRocStage = awdlRocBlocked ? "unsupported-firmware" : "waiting-for-link";
+            }
+            awdlStage = awdlEnabled ? "waiting-for-link" : "no-timer";
+            getController()->setProperty("ITLAWDLCoexBackend", "iwm");
+            iwm_awdl_publish();
+        }
+    }
+#endif
     return true;
 }
+
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+extern bool itlAWDLBuildVerified();
+extern bool itlAWDLIwmAddress(IOEthernetController *, uint8_t *);
+extern bool itlAWDLIwmChannelPlan(uint8_t *, uint32_t *);
+
+namespace {
+constexpr uint32_t listenerMac = IWM_FW_CMD_ID_AND_COLOR(1, 0);
+
+uint64_t iwm_awdl_now_us()
+{
+    uint64_t absolute, ns;
+    clock_get_uptime(&absolute);
+    absolutetime_to_nanoseconds(absolute, &ns);
+    return ns / 1000;
+}
+}
+
+void ItlIwm::iwm_awdl_publish()
+{
+    auto *controller = getController();
+    controller->setProperty("ITLAWDLCoexAdded", awdlBound && !awdlBlocked && !awdlBusy);
+    controller->setProperty("ITLAWDLCoexChannel", uint32_t(com.sc_awdl_channel), 32);
+    controller->setProperty("ITLAWDLCoexStage", awdlStage);
+    controller->setProperty("ITLAWDLCoexFaultReason", awdlFaultReason);
+    controller->setProperty("ITLAWDLCoexTxRequested", awdlTxEnabled);
+    controller->setProperty("ITLAWDLCoexMacResult", uint32_t(awdlMacResult), 32);
+    controller->setProperty("ITLAWDLCoexBindResult", uint32_t(awdlBindResult), 32);
+    controller->setProperty("ITLAWDLCoexBindStatus", awdlBindingStatus, 32);
+    controller->setProperty("ITLAWDLCoexTxSetupResult", uint32_t(awdlTxResult), 32);
+    controller->setProperty("ITLAWDLCoexLastError", uint32_t(awdlLastError), 32);
+    controller->setProperty("ITLAWDLCoexAdds", awdlAdds, 32);
+    controller->setProperty("ITLAWDLCoexRemoves", awdlRemoves, 32);
+    controller->setProperty("ITLAWDLCoexFaults", awdlFaults, 32);
+    controller->setProperty("ITLAWDLCoexRxDataPromisc", awdlDataRxPromiscEnabled);
+    if (awdlRocEnabled) {
+        controller->setProperty("ITLAWDLCoexHomeChannel", uint32_t(iwm_awdl_associated_channel()), 32);
+        controller->setProperty("ITLAWDLCoexStationChannel", uint32_t(iwm_awdl_station_channel()), 32);
+        controller->setProperty("ITLAWDLCoexRocStage", awdlRocStage);
+        controller->setProperty("ITLAWDLCoexRocChannel", uint32_t(awdlRocChannel), 32);
+        controller->setProperty("ITLAWDLCoexRocAllowedMask", uint32_t(awdlRocMask), 32);
+        controller->setProperty("ITLAWDLCoexRocMccMask", uint32_t(awdlRocMcc.mask), 32);
+        controller->setProperty("ITLAWDLCoexRocHostMask", uint32_t(awdlRocHostMask), 32);
+        controller->setProperty("ITLAWDLCoexRocMccListenMask", uint32_t(awdlRocMcc.listenMask), 32);
+        controller->setProperty("ITLAWDLCoexRocHostListenMask", uint32_t(awdlRocHostListenMask), 32);
+        controller->setProperty("ITLAWDLCoexRocListenMask", uint32_t(awdlRocListenMask), 32);
+        controller->setProperty("ITLAWDLCoexRocPlanEnabled", awdlRocPlanEnabled);
+        controller->setProperty("ITLAWDLCoexRocPlanReady", awdlRocPlanReady);
+        controller->setProperty("ITLAWDLCoexRocPlanVersion", awdlRocPlanVersion, 32);
+        controller->setProperty("ITLAWDLCoexRocPlanRequestedMask", uint32_t(awdlRocPlanRequestedMask), 32);
+        controller->setProperty("ITLAWDLCoexRocPlanFirst", uint32_t(awdlRocPlanFirst), 32);
+        controller->setProperty("ITLAWDLCoexRocPlanSecond", uint32_t(awdlRocPlanSecond), 32);
+        controller->setProperty("ITLAWDLCoexRocTxFirst", uint32_t(awdlRocTxFirst), 32);
+        controller->setProperty("ITLAWDLCoexRocTxSecond", uint32_t(awdlRocTxSecond), 32);
+        controller->setProperty("ITLAWDLCoexRocTxPlanSlotMask", uint32_t(awdlRocTxPlanSlots), 32);
+        if (awdlRocPlanEnabled && awdlRocTxEnabled) {
+            char plan[64] = {};
+            size_t used = 0;
+            for (unsigned i = 0; i < nitems(awdlRocTxPlan) && used < sizeof(plan); ++i) {
+                const int written = snprintf(plan + used, sizeof(plan) - used, "%s%u",
+                    i ? "," : "", unsigned(awdlRocTxPlan[i]));
+                if (written < 0 || size_t(written) >= sizeof(plan) - used)
+                    break;
+                used += size_t(written);
+            }
+            controller->setProperty("ITLAWDLCoexRocEffectivePlan", plan);
+        }
+        char profile[160];
+        const auto &mcc = awdlRocMcc;
+        const auto &nvm = com.sc_awdl_nvm_flags;
+        snprintf(profile, sizeof(profile),
+            "mcc=%04x source=%u count=%u status=%u mccFlags(6/40/44/149)=%04x/%04x/%04x/%04x nvmFlags=%04x/%04x/%04x/%04x",
+            unsigned(mcc.country), unsigned(mcc.source), mcc.count, mcc.status,
+            mcc.flags[0], mcc.flags[1], mcc.flags[2], mcc.flags[3],
+            unsigned(nvm[6]), unsigned(nvm[40]), unsigned(nvm[44]), unsigned(nvm[149]));
+        controller->setProperty("ITLAWDLCoexRocProfile", profile);
+        controller->setProperty("ITLAWDLCoexRocDwellMinUS", awdlRocDwellMin, 32);
+        controller->setProperty("ITLAWDLCoexRocDwellMaxUS", awdlRocDwellMax, 32);
+        controller->setProperty("ITLAWDLCoexRocMPDU", awdlRocMpdu, 32);
+        controller->setProperty("ITLAWDLCoexRocMPDUBad", awdlRocMpduBad, 32);
+        controller->setProperty("ITLAWDLCoexRocRxWindowMPDU", awdlRocWindowMpdu, 32);
+        controller->setProperty("ITLAWDLCoexRocRxWindowOtherChannelMPDU", awdlRocWindowOtherChannelMpdu, 32);
+        controller->setProperty("ITLAWDLCoexRocRxWindowBadStatus", awdlRocWindowBadStatus, 32);
+        controller->setProperty("ITLAWDLCoexRocRxWindowLastChannel", awdlRocWindowLastChannel, 32);
+        controller->setProperty("ITLAWDLCoexRocRxWindowLastStatus", awdlRocWindowLastStatus, 32);
+        controller->setProperty("ITLAWDLCoexRocBeacons", awdlRocBeacons, 32);
+        if (awdlRocBeaconFingerprint) {
+            controller->setProperty("ITLAWDLCoexRocTargetBeacons", awdlRocTargetBeacons, 32);
+            controller->setProperty("ITLAWDLCoexRocTargetOutsideWindow", awdlRocTargetOutsideWindow, 32);
+            controller->setProperty("ITLAWDLCoexRocTargetScanBeacons", awdlRocTargetScanBeacons, 32);
+        }
+        controller->setProperty("ITLAWDLCoexRocActionCandidates", awdlRocActionCandidates, 32);
+        controller->setProperty("ITLAWDLCoexRocUnconfirmedMPDU", awdlRocUnconfirmedMpdu, 32);
+        controller->setProperty("ITLAWDLCoexRocVisits", awdlRocVisits, 32);
+        controller->setProperty("ITLAWDLCoexRocStarts", awdlRocStarts + awdlRoc.starts, 32);
+        controller->setProperty("ITLAWDLCoexRocEnds", awdlRocEnds + awdlRoc.ends, 32);
+        controller->setProperty("ITLAWDLCoexRocObserved", awdlRocObserved, 32);
+        controller->setProperty("ITLAWDLCoexRocForwarded", awdlRocForwarded, 32);
+        controller->setProperty("ITLAWDLCoexRocResult", uint32_t(awdlRocResult), 32);
+        if (awdlRocTxEnabled) {
+            controller->setProperty("ITLAWDLCoexRocTxChannel", uint32_t(awdlRocTxChannel), 32);
+            controller->setProperty("ITLAWDLCoexRocTxRateMbps", awdlRocTx.rateMbps, 32);
+            controller->setProperty("ITLAWDLCoexRocTxRate24Enabled", awdlRocRate24);
+            controller->setProperty("ITLAWDLCoexRocTxSubmitted", awdlRocTx.submitted, 32);
+            controller->setProperty("ITLAWDLCoexRocTxDataSubmitted", awdlRocTx.dataSubmitted, 32);
+            controller->setProperty("ITLAWDLCoexRocTxAcked", awdlRocTx.acked, 32);
+            controller->setProperty("ITLAWDLCoexRocTxDataAcked", awdlRocTx.dataAcked, 32);
+            controller->setProperty("ITLAWDLCoexRocTxSubmittedPlanSlots", uint32_t(awdlRocTx.submittedPlanSlots), 32);
+            controller->setProperty("ITLAWDLCoexRocTxDataSubmittedPlanSlots", uint32_t(awdlRocTx.dataSubmittedPlanSlots), 32);
+            controller->setProperty("ITLAWDLCoexRocTxAckedPlanSlots", uint32_t(awdlRocTx.ackedPlanSlots), 32);
+            controller->setProperty("ITLAWDLCoexRocTxFailedPlanSlots", uint32_t(awdlRocTx.failedPlanSlots), 32);
+            controller->setProperty("ITLAWDLCoexRocTxLastSubmittedPlanSlot", uint32_t(awdlRocTx.lastSubmittedPlanSlot), 32);
+            controller->setProperty("ITLAWDLCoexRocTxLastSubmittedChannel", uint32_t(awdlRocTx.lastSubmittedChannel), 32);
+            controller->setProperty("ITLAWDLCoexRocTxLastSubmittedKind", uint32_t(awdlRocTx.lastSubmittedKind), 32);
+            controller->setProperty("ITLAWDLCoexRocTxLastSubmittedExpectsAck", awdlRocTx.lastSubmittedExpectsAck);
+            controller->setProperty("ITLAWDLCoexRocTxDone", awdlRocTx.done, 32);
+            controller->setProperty("ITLAWDLCoexRocTxFailed", awdlRocTx.failed, 32);
+            controller->setProperty("ITLAWDLCoexRocTxMissedSlots", awdlRocTx.missed, 32);
+            controller->setProperty("ITLAWDLCoexRocTxMissedLateSlots", awdlRocTx.missedLate, 32);
+            controller->setProperty("ITLAWDLCoexRocTxMissedNoSyncSlots", awdlRocTx.missedNoSync, 32);
+            controller->setProperty("ITLAWDLCoexRocTxMissedNoStartSlots", awdlRocTx.missedNoStart, 32);
+            controller->setProperty("ITLAWDLCoexRocTxMissedNoSyncGateMask", awdlRocTx.missedNoSyncGateMask, 32);
+            controller->setProperty("ITLAWDLCoexRocTxMissedLatePlanSlots", uint32_t(awdlRocTx.missedLatePlanSlots), 32);
+            controller->setProperty("ITLAWDLCoexRocTxMissedNoSyncPlanSlots", uint32_t(awdlRocTx.missedNoSyncPlanSlots), 32);
+            controller->setProperty("ITLAWDLCoexRocTxMissedLastEarlyUS", awdlRocTx.missedLastEarlyUS, 32);
+            controller->setProperty("ITLAWDLCoexRocTxMissedLastLateUS", awdlRocTx.missedLastLateUS, 32);
+            controller->setProperty("ITLAWDLCoexRocTxMissedMaxLateUS", awdlRocTx.missedMaxLateUS, 32);
+            controller->setProperty("ITLAWDLCoexRocTxFlushes", awdlRocTx.flushes, 32);
+            controller->setProperty("ITLAWDLCoexRocTxLost", awdlRocTx.lost, 32);
+            controller->setProperty("ITLAWDLCoexRocTxLastStatus", awdlRocTx.lastStatus, 32);
+            controller->setProperty("ITLAWDLCoexRocTxLastRawStatus", uint32_t(awdlRocTx.lastRawStatus), 32);
+            controller->setProperty("ITLAWDLCoexRocTxLastTryCount", uint32_t(awdlRocTx.lastTryCount), 32);
+            controller->setProperty("ITLAWDLCoexRocTxGateMask", awdlRocTx.gateMask, 32);
+            controller->setProperty("ITLAWDLCoexRocTxPlanSlot", uint32_t(awdlRocTx.planSlot), 32);
+            controller->setProperty("ITLAWDLCoexRocTxPlanSlotAllowed", awdlRocTx.planSlotTxAllowed);
+            controller->setProperty("ITLAWDLCoexRocTxPlanClockEpochUS", awdlRocTx.epoch, 64);
+            controller->setProperty("ITLAWDLCoexRocTxLastGateMask", awdlRocTx.lastGateMask, 32);
+            controller->setProperty("ITLAWDLCoexRocTxLastPlanSlot", uint32_t(awdlRocTx.lastPlanSlot), 32);
+            controller->setProperty("ITLAWDLCoexRocTxLastPlanSlotAllowed", awdlRocTx.lastPlanSlotTxAllowed);
+            controller->setProperty("ITLAWDLCoexRocTxLastWindowStarts", awdlRocTx.lastWindowStarts, 32);
+            controller->setProperty("ITLAWDLCoexRocTxLastWindowEnds", awdlRocTx.lastWindowEnds, 32);
+            controller->setProperty("ITLAWDLCoexRocTxLastWindowDwellUS", awdlRocTx.lastWindowDwellUS, 32);
+            controller->setProperty("ITLAWDLCoexRocTxUnicastRetryLimit", ItlAWDL::iwmRocUnicastRetryLimit, 32);
+            controller->setProperty("ITLAWDLCoexRocTxUnicastLifetimeUS", ItlAWDL::iwmRocUnicastLifetimeUS, 32);
+        }
+    }
+    iwm_awdl_publish_rx(&com);
+    if (awdlTxEnabled)
+        iwm_awdl_tx_publish();
+}
+
+void ItlIwm::iwm_awdl_timeout(void *arg)
+{
+    auto *that = static_cast<ItlIwm *>(arg);
+    if (!that->dmaDetaching && !that->awdlBlocked && !(that->com.sc_flags & IWM_FLAG_SHUTDOWN))
+        task_add(that->com.sc_nswq, &that->awdlTask);
+}
+
+void ItlIwm::iwm_awdl_task(void *arg)
+{
+    auto *that = static_cast<ItlIwm *>(arg);
+    that->getMainCommandGate()->runAction(
+        [](OSObject *, void *owner, void *, void *, void *) -> IOReturn {
+            static_cast<ItlIwm *>(owner)->iwm_awdl_tick();
+            return kIOReturnSuccess;
+        }, that);
+}
+
+void ItlIwm::iwm_awdl_arm(unsigned milliseconds)
+{
+    if (!awdlEnabled)
+        return;
+    getMainCommandGate()->runAction(
+        [](OSObject *, void *owner, void *delay, void *, void *) -> IOReturn {
+            auto *that = static_cast<ItlIwm *>(owner);
+            if (that->awdlTimer && !that->dmaDetaching && !that->awdlBlocked &&
+                !(that->com.sc_flags & IWM_FLAG_SHUTDOWN))
+                timeout_add_msec(&that->awdlTimer, *static_cast<unsigned *>(delay));
+            return kIOReturnSuccess;
+        }, this, &milliseconds);
+}
+
+unsigned ItlIwm::iwm_awdl_associated_channel()
+{
+    auto *ic = &com.sc_ic;
+    const auto *bss = reinterpret_cast<const iwm_node *>(ic->ic_bss);
+    if (dmaDetaching || (com.sc_flags & (IWM_FLAG_SHUTDOWN | IWM_FLAG_HW_ERR | IWM_FLAG_RFKILL)) ||
+        (IC2IFP(ic)->if_flags & (IFF_UP | IFF_RUNNING)) != (IFF_UP | IFF_RUNNING) ||
+        ic->ic_state != IEEE80211_S_RUN || com.ns_nstate != IEEE80211_S_RUN ||
+        ic->ic_opmode != IEEE80211_M_STA || !(com.sc_flags & IWM_FLAG_BINDING_ACTIVE) ||
+        !(com.sc_flags & IWM_FLAG_STA_ACTIVE) ||
+        !bss || !bss->in_ni.ni_associd || ((ic->ic_flags & IEEE80211_F_RSNON) && !bss->in_ni.ni_port_valid) ||
+        bss->in_phyctxt != &com.sc_phyctxt[0] || !bss->in_phyctxt->channel ||
+        !bss->in_ni.ni_chan || bss->in_ni.ni_chan == IEEE80211_CHAN_ANYC)
+        return 0;
+
+    const unsigned station = ieee80211_chan2ieee(ic, bss->in_ni.ni_chan);
+    const unsigned phy = ieee80211_chan2ieee(ic, bss->in_phyctxt->channel);
+    return station < nitems(com.sc_awdl_nvm_flags) && station == phy ? station : 0;
+}
+
+bool ItlIwm::iwm_awdl_channel_permitted(unsigned channel)
+{
+    const auto &ic = com.sc_ic;
+    if (!channel || channel >= nitems(com.sc_awdl_nvm_flags) || !isset(ic.ic_chan_active, channel))
+        return false;
+    const auto flags = com.sc_awdl_nvm_flags[channel];
+    const auto hostFlags = ic.ic_channels[channel].ic_flags;
+    return ItlIwmAWDL::channelPermitted(
+        channel, iwm_awdl_associated_channel(), (flags & IWM_NVM_CHANNEL_VALID) != 0,
+        (flags & IWM_NVM_CHANNEL_ACTIVE) != 0, (flags & IWM_NVM_CHANNEL_RADAR) != 0,
+        true, (hostFlags & IEEE80211_CHAN_PASSIVE) != 0,
+        (hostFlags & IEEE80211_CHAN_NOADHOC) != 0);
+}
+
+bool ItlIwm::iwm_awdl_channel_listen_permitted(unsigned channel)
+{
+    const auto &ic = com.sc_ic;
+    if (!channel || channel >= nitems(com.sc_awdl_nvm_flags) || !isset(ic.ic_chan_active, channel))
+        return false;
+    const auto nvmFlags = com.sc_awdl_nvm_flags[channel];
+    const auto hostFlags = ic.ic_channels[channel].ic_flags;
+    return ic.ic_channels[channel].ic_freq && (nvmFlags & IWM_NVM_CHANNEL_VALID) &&
+        !(nvmFlags & (IWM_NVM_CHANNEL_RADAR | IWM_NVM_CHANNEL_DFS)) &&
+        !(hostFlags & IEEE80211_CHAN_DFS);
+}
+
+unsigned ItlIwm::iwm_awdl_station_channel()
+{
+    const unsigned station = iwm_awdl_associated_channel();
+    const bool permitted = iwm_awdl_channel_permitted(station);
+    return ItlIwmAWDL::sharedChannel(station, station, permitted) ? station : 0;
+}
+
+unsigned ItlIwm::iwm_awdl_rx_channel()
+{
+    if (awdlRocEnabled && !awdlRocBlocked && awdlRoc.phase == ItlIwmAWDL::RocWindow::Running &&
+        awdlRocHome && iwm_awdl_associated_channel() == awdlRocHome &&
+        !(com.sc_flags & (IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN)) &&
+        iwm_awdl_now_us() < awdlRocDeadline)
+        return awdlRocChannel;
+    if (iwm_awdl_active(&com))
+        return com.sc_awdl_channel;
+    return 0;
+}
+
+void ItlIwm::iwm_awdl_roc_notify(const struct iwm_time_event_notif &event)
+{
+    if (!awdlRocEnabled || awdlRocBlocked || le32toh(event.id_and_color) != ItlIwmAWDL::rocAuxMac)
+        return;
+    awdlRoc.notify({le32toh(event.unique_id), le32toh(event.action), le32toh(event.status),
+                    le32toh(event.timestamp)});
+    if (awdlRocTxEnabled && (awdlRoc.phase == ItlIwmAWDL::RocWindow::Done ||
+        awdlRoc.phase == ItlIwmAWDL::RocWindow::Running)) {
+        getMainCommandGate()->commandWakeup(&awdlRoc);
+        iwm_awdl_arm(1);
+    }
+}
+
+bool ItlIwm::iwm_awdl_roc_gp2(uint32_t &gp2)
+{
+    if (!iwm_nic_lock(&com))
+        return false;
+    // 9000 uses the peripheral system clock rather than CSR_GP2.
+    gp2 = iwm_read_prph(&com, IWM_DEVICE_SYSTEM_TIME_REG);
+    iwm_nic_unlock(&com);
+    return gp2 != UINT32_MAX;
+}
+
+bool ItlIwm::iwm_awdl_roc_may_tx(uint32_t lifetime)
+{
+    using namespace ItlIwmAWDL;
+    const uint64_t now = iwm_awdl_now_us();
+    RocTxPreflight preflight{};
+    preflight.enabled = awdlRocTxEnabled && !awdlRocBlocked;
+    preflight.running = awdlRoc.phase == RocWindow::Running;
+    preflight.channelMatches = awdlRocTxChannel && awdlRocTxChannel == awdlRocChannel;
+    preflight.channelMapKnown = awdlRocMapKnown;
+    preflight.planSlotAllowed = awdlRocTx.planSlotTxAllowed;
+    preflight.homeMatches = awdlRocHome && awdlRocHome == iwm_awdl_associated_channel();
+    preflight.quiet = !awdlRocTx.scans && !awdlRocTx.draining &&
+        !(com.sc_flags & (IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN | IWM_FLAG_TE_ACTIVE));
+    preflight.testWindowOpen = rocTxWindowOpen(now, awdlRocTx.stopAt);
+    preflight.slotDue = now >= awdlRocTx.slot;
+    preflight.scanGuardClear = now >= awdlRocTx.scanGuard;
+    const uint32_t gates = rocTxPreflightGateMask(preflight);
+    if (gates) {
+        awdlRocTx.gateMask |= gates;
+        return false;
+    }
+    if (!rocTxAligned(awdlRocTx.sampleUS, awdlRocTx.requestGp2, awdlRoc.startGp2, awdlRocTx.slot)) {
+        awdlRocTx.gateMask |= rocTxGateStartAlignment;
+        return false;
+    }
+    uint32_t gp2;
+    if (!iwm_awdl_roc_gp2(gp2)) {
+        awdlRocTx.gateMask |= rocTxGateClockRead;
+        return false;
+    }
+    if (!rocTxCanPost(iwm_awdl_now_us(), awdlRocTx.slot, gp2, awdlRoc.startGp2, lifetime)) {
+        awdlRocTx.gateMask |= rocTxGateDwell;
+        return false;
+    }
+    return true;
+}
+
+void ItlIwm::iwm_awdl_roc_tx_stop()
+{
+    awdlRocTx.planSlot = 15;
+    awdlRocTx.epoch = awdlRocTx.slot = 0;
+    awdlRocTx.planInitialized = false;
+    awdlRocMapKnown = false;
+    awdlRocTxChannel = 0;
+    awdlRocTxFirst = awdlRocTxSecond = 0;
+    awdlRocTx.planSlotTxAllowed = false;
+    awdlRocRxPeers = {};
+}
+
+int ItlIwm::iwm_awdl_roc_drain()
+{
+    if (!awdlRocTx.owned)
+        return 0;
+    const unsigned epoch = awdlEpoch;
+    uint64_t deadline;
+    clock_interval_to_deadline(150, kMillisecondScale, &deadline);
+    if (awdlRocTx.draining) {
+        while (epoch == awdlEpoch && awdlRocTx.owned && awdlRocTx.draining) {
+            if (getMainCommandGate()->commandSleep(&awdlRocTx, deadline, THREAD_UNINT) != THREAD_AWAKENED)
+                break;
+        }
+        return epoch != awdlEpoch ? ECANCELED : awdlRocTx.owned ? EBUSY : 0;
+    }
+    awdlRocTx.draining = true;
+    ++awdlRocTx.flushes;
+    int error = iwm_flush_tx_path(&com, 1U << IWM_DQA_AUX_QUEUE);
+    clock_interval_to_deadline(150, kMillisecondScale, &deadline);
+    while (!error && epoch == awdlEpoch && awdlRocTx.owned) {
+        if (getMainCommandGate()->commandSleep(&awdlRocTx, deadline, THREAD_UNINT) != THREAD_AWAKENED)
+            error = ETIMEDOUT;
+    }
+    if (epoch != awdlEpoch)
+        return ECANCELED;
+    awdlRocTx.draining = false;
+    getMainCommandGate()->commandWakeup(&awdlRocTx);
+    if (error && awdlRocTx.owned) {
+        // A flush reply does not return DMA ownership. Only TX completion or
+        // the normal hardware reset can release the buffer.
+        ++awdlRocTx.lost;
+        awdlRocBlocked = true;
+        awdlRocResult = error;
+        awdlRocStage = "tx-drain-failed-disabled";
+        if (!(com.sc_flags & IWM_FLAG_SHUTDOWN))
+            task_add(systq, &com.init_task);
+        return error;
+    }
+    return 0;
+}
+
+int ItlIwm::iwm_awdl_roc_scan_barrier()
+{
+    using namespace ItlIwmAWDL;
+    awdlRocHome = 0;
+    ++awdlRocRevision;
+    const unsigned epoch = awdlEpoch;
+    uint64_t deadline;
+    clock_interval_to_deadline(250, kMillisecondScale, &deadline);
+    while (!awdlRocBlocked && awdlRoc.phase != RocWindow::Idle && awdlRoc.phase != RocWindow::Done) {
+        const int result = getMainCommandGate()->commandSleep(&awdlRoc, deadline, THREAD_UNINT);
+        if (epoch != awdlEpoch || dmaDetaching || (com.sc_flags & IWM_FLAG_SHUTDOWN))
+            return ECANCELED;
+        if (result != THREAD_AWAKENED) {
+            awdlRocBlocked = true;
+            awdlRocResult = ETIMEDOUT;
+            awdlRocStage = "scan-window-timeout-disabled";
+        }
+    }
+    return iwm_awdl_roc_drain();
+}
+
+void ItlIwm::iwm_awdl_roc_tick(unsigned home, const uint8_t *address, uint64_t now)
+{
+    using namespace ItlIwmAWDL;
+    if (!awdlRocEnabled || awdlRocBlocked)
+        return;
+    if (awdlRoc.phase == RocWindow::Done) {
+        if (awdlRocTxEnabled && iwm_awdl_roc_drain())
+            return;
+        awdlRocStarts += awdlRoc.starts;
+        awdlRocEnds += awdlRoc.ends;
+        const uint32_t dwell = awdlRoc.dwellUS;
+        if (dwell && dwell <= rocNotifyTimeoutUS) {
+            if (!awdlRocDwellMin || dwell < awdlRocDwellMin)
+                awdlRocDwellMin = dwell;
+            if (dwell > awdlRocDwellMax)
+                awdlRocDwellMax = dwell;
+        }
+        if (awdlRocTxEnabled && !awdlRocTx.syncSubmitted && awdlRocTx.planSlotTxAllowed) {
+            ++awdlRocTx.missed;
+            ++awdlRocTx.missedNoSync;
+            awdlRocTx.missedNoSyncPlanSlots |= rocTxPlanSlotBit(awdlRocTx.planSlot);
+            awdlRocTx.missedNoSyncGateMask |= awdlRocTx.gateMask;
+            awdlRocTx.gateMask |= rocTxGateWindowNoSync;
+            if (!awdlRoc.starts) {
+                ++awdlRocTx.missedNoStart;
+                awdlRocTx.gateMask |= rocTxGateNoStartEvent;
+            }
+        }
+        awdlRocTx.lastGateMask = awdlRocTx.gateMask;
+        awdlRocTx.lastPlanSlot = awdlRocTx.planSlot;
+        awdlRocTx.lastPlanSlotTxAllowed = awdlRocTx.planSlotTxAllowed;
+        awdlRocTx.lastWindowStarts = awdlRoc.starts;
+        awdlRocTx.lastWindowEnds = awdlRoc.ends;
+        awdlRocTx.lastWindowDwellUS = awdlRoc.dwellUS;
+        awdlRoc = {};
+        awdlRocHome = 0;
+        awdlRocStage = "window-finished";
+    }
+    if (awdlRoc.phase != RocWindow::Idle) {
+        if (awdlRoc.phase == RocWindow::Uncertain || now >= awdlRocDeadline) {
+            if (awdlRocTxEnabled && !awdlRocTx.syncSubmitted && awdlRocTx.planSlotTxAllowed) {
+                awdlRocTx.gateMask |= rocTxGateWindowNoSync;
+                if (!awdlRoc.starts)
+                    awdlRocTx.gateMask |= rocTxGateNoStartEvent;
+            }
+            awdlRocTx.lastGateMask = awdlRocTx.gateMask;
+            awdlRocTx.lastPlanSlot = awdlRocTx.planSlot;
+            awdlRocTx.lastPlanSlotTxAllowed = awdlRocTx.planSlotTxAllowed;
+            awdlRocTx.lastWindowStarts = awdlRoc.starts;
+            awdlRocTx.lastWindowEnds = awdlRoc.ends;
+            awdlRocTx.lastWindowDwellUS = awdlRoc.dwellUS;
+            awdlRocBlocked = true;
+            awdlRocStage = "window-unconfirmed-disabled";
+            if (!awdlRocResult)
+                awdlRocResult = ETIMEDOUT;
+            if (awdlRocTxEnabled)
+                iwm_awdl_roc_drain();
+        } else if (awdlRocTxEnabled && awdlRoc.phase == RocWindow::Running) {
+            const bool homeMatches = home && home == awdlRocHome;
+            const bool addressMatches = address &&
+                !memcmp(com.sc_awdl_addr, address, IEEE80211_ADDR_LEN);
+            if (address && homeMatches && addressMatches)
+                iwm_awdl_roc_tx_tick(now);
+            else {
+                awdlRocTx.gateMask |= rocTxContextGateMask(
+                    {address != nullptr, homeMatches, addressMatches});
+                awdlRocHome = 0;
+            }
+        }
+        return;
+    }
+    if ((!awdlRocTxEnabled && awdlRocVisits >= rocMaxVisits) ||
+        rocTxWindowExpired(now, awdlRocTx.stopAt)) {
+        awdlRocStage = "probe-complete";
+        if (awdlRocTxEnabled)
+            iwm_awdl_roc_tx_stop();
+        return;
+    }
+    if (!home || !address) {
+        awdlRocReadyAt = 0;
+        return;
+    }
+    if (!awdlRocReadyAt)
+        awdlRocReadyAt = now + settleUS;
+    if (now < awdlRocReadyAt || now < awdlRocNext || (awdlBound && !awdlRocPlanEnabled) || awdlBusy ||
+        (awdlRocTxEnabled && (awdlRocTx.scans || awdlRocTx.owned || now < awdlRocTx.scanGuard)) ||
+        (com.sc_flags & (IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN | IWM_FLAG_TE_ACTIVE)))
+        return;
+    const auto *node = com.sc_ic.ic_bss;
+    const unsigned duration = awdlRocTxEnabled
+        ? (rocTxDtim(node->ni_intval, node->ni_dtimperiod) ? rocTxDurationTU : 0)
+        : rocDurationTU(node->ni_intval, node->ni_dtimperiod);
+    if (!duration) {
+        awdlRocStage = "waiting-for-dtim";
+        awdlRocNext = now + rocRestUS;
+        return;
+    }
+    const unsigned epoch = awdlEpoch;
+    const unsigned revision = awdlRocRevision;
+    if (!awdlRocMapKnown) {
+        RocMccProfile profile;
+        // Linux iwlwifi mvm's read of the current domain. Do not set a country.
+        const int error = iwm_send_update_mcc_cmd(&com, "ZZ", &profile);
+        if (epoch != awdlEpoch || revision != awdlRocRevision || iwm_awdl_associated_channel() != home ||
+            node != com.sc_ic.ic_bss ||
+            (com.sc_flags & (IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN | IWM_FLAG_TE_ACTIVE)))
+            return;
+        if (error) {
+            awdlRocResult = error;
+            awdlRocStage = "firmware-channel-map-unavailable";
+            awdlRocNext = UINT64_MAX; // Retry after a firmware country notice or association.
+            return;
+        }
+        awdlRocMcc = profile;
+        awdlRocMapKnown = true;
+    }
+    awdlRocHostMask = 0;
+    awdlRocHostListenMask = 0;
+    for (unsigned i = 0; i < nitems(socialChannels); ++i) {
+        if (iwm_awdl_channel_permitted(socialChannels[i]))
+            awdlRocHostMask |= 1U << i;
+        if (iwm_awdl_channel_listen_permitted(socialChannels[i]))
+            awdlRocHostListenMask |= 1U << i;
+    }
+    const uint8_t txMask = awdlRocMcc.mask & awdlRocHostMask;
+    awdlRocListenMask = awdlRocMcc.listenMask & awdlRocHostListenMask;
+    const uint8_t usableMask = awdlRocPlanEnabled && !awdlRocTxEnabled ? awdlRocListenMask : txMask;
+    awdlRocMask = usableMask;
+    uint8_t requestedPlan[16] = {};
+    uint32_t planVersion = 0;
+    awdlRocPlanReady = awdlRocPlanEnabled && itlAWDLIwmChannelPlan(requestedPlan, &planVersion);
+    if (awdlRocPlanEnabled && !awdlRocPlanReady) {
+        // In plan mode, never roam or transmit on a guessed channel.
+        // Keep Wi-Fi associated and retry until macOS supplies a stable plan.
+        awdlRocStage = "waiting-for-channel-plan";
+        awdlRocNext = now + rocRestUS;
+        return;
+    }
+    ItlIwmAWDL::RocChannelPlan channelPlan;
+    if (awdlRocPlanEnabled && awdlRocPlanReady) {
+        channelPlan = rocChannelPlan(requestedPlan, nitems(requestedPlan), home, usableMask,
+                                     awdlRocTxEnabled ? 0 : awdlRocVisits);
+        awdlRocPlanVersion = planVersion;
+    } else {
+        awdlRocPlanVersion = 0;
+        channelPlan.first = rocNextChannel(home, awdlRocTxEnabled ? 0 : awdlRocVisits, usableMask);
+    }
+    ItlIwmAWDL::RocSyncPlan syncPlan{};
+    if (awdlRocPlanEnabled && awdlRocPlanReady && awdlRocTxEnabled)
+        syncPlan = rocSyncPlan(requestedPlan, nitems(requestedPlan), home, txMask, awdlRocListenMask);
+    awdlRocPlanRequestedMask = channelPlan.requestedMask;
+    awdlRocPlanFirst = channelPlan.first;
+    awdlRocPlanSecond = channelPlan.second;
+    uint8_t channel = awdlRocPlanEnabled && !awdlRocTxEnabled
+        ? rocChannelForCycle(channelPlan, awdlRocVisits) : channelPlan.first;
+    if (!channel) {
+        awdlRocResult = 0;
+        awdlRocStage = awdlRocPlanEnabled && !awdlRocTxEnabled
+            ? "no-permitted-plan-channel" : "no-permitted-awdl-channel";
+        awdlRocNext = UINT64_MAX;
+        return;
+    }
+    uint8_t current[IEEE80211_ADDR_LEN] = {};
+    if (!itlAWDLIwmAddress(getController(), current) || memcmp(current, address, sizeof(current)))
+        return;
+    uint32_t gp2;
+    if (!iwm_awdl_roc_gp2(gp2)) {
+        awdlRocNext = now + rocRestUS;
+        return;
+    }
+    const uint64_t sample = iwm_awdl_now_us();
+    if (awdlRocTxEnabled) {
+        const uint8_t txFirst = channelPlan.first;
+        const uint8_t txSecond = awdlRocPlanEnabled ? channelPlan.second : 0;
+        const bool planChanged = txFirst != awdlRocTxFirst || txSecond != awdlRocTxSecond ||
+            (awdlRocPlanEnabled && (memcmp(syncPlan.channels, awdlRocTxPlan, sizeof(awdlRocTxPlan)) ||
+                                    syncPlan.txSlots != awdlRocTxPlanSlots));
+        if (!awdlRocTx.planInitialized || planChanged ||
+            memcmp(com.sc_awdl_addr, current, sizeof(current))) {
+            awdlRocRxPeers = {};
+            awdlRocTxFirst = txFirst;
+            awdlRocTxSecond = txSecond;
+            if (awdlRocPlanEnabled) {
+                memcpy(awdlRocTxPlan, syncPlan.channels, sizeof(awdlRocTxPlan));
+                awdlRocTxPlanSlots = syncPlan.txSlots;
+            }
+            awdlRocTxChannel = txFirst;
+            IEEE80211_ADDR_COPY(com.sc_awdl_addr, current);
+            // The macOS native sequence is indexed from its uptime AWDL clock
+            // epoch (zero). Reuse that clock for both the advertised sync
+            // frame and the ROC slot picker instead of creating a new phase
+            // whenever this test starts or its plan changes.
+            awdlRocTx.epoch = 0;
+            awdlRocTx.planInitialized = true;
+            awdlRocTx.planSlot = 15;
+            awdlRocTx.planSlotTxAllowed = false;
+            const unsigned currentSlot = ItlIwmAWDL::rocTxPlanSlotAt(sample);
+            unsigned firstSlot = 16;
+            if (awdlRocPlanEnabled) {
+                firstSlot = rocSyncNextSlot(syncPlan, home, currentSlot, false, 2);
+            } else {
+                ItlIwmAWDL::RocSyncPlan legacyPlan{};
+                ItlIwmAWDL::rocTxSchedule(txFirst, txSecond, legacyPlan.channels);
+                firstSlot = rocSyncNextSlot(legacyPlan, home, currentSlot, false, 2);
+            }
+            if (firstSlot >= 16) {
+                awdlRocTx.planInitialized = false;
+                awdlRocResult = 0;
+                awdlRocStage = "no-permitted-plan-channel";
+                awdlRocNext = UINT64_MAX;
+                return;
+            }
+            const uint64_t firstSlotStart = ItlIwmAWDL::rocTxPlanSlotStartAfter(sample, firstSlot, 2);
+            if (!firstSlotStart || firstSlotStart < rocTxLeadUS) {
+                awdlRocTx.planInitialized = false;
+                awdlRocResult = 0;
+                awdlRocStage = "native-plan-slot-unrepresentable";
+                awdlRocNext = UINT64_MAX;
+                return;
+            }
+            awdlRocNext = firstSlotStart - rocTxLeadUS;
+            if (!awdlRocTx.stopAt)
+                awdlRocTx.stopAt = sample + rocTxTestUS;
+            awdlRocStage = awdlRocPlanEnabled ? "waiting-for-native-plan-slot" : "waiting-for-slot";
+            return;
+        }
+        // Timer-based requests are best effort. Plan mode selects the next
+        // off-home slot in macOS's actual 16-entry sequence and never sends on
+        // passive-only entries. Legacy mode retains its two-channel cadence.
+        const uint64_t slot = awdlRocNext + rocTxLeadUS;
+        unsigned cycle = 0;
+        if (awdlRocPlanEnabled) {
+            if (slot < awdlRocTx.epoch) {
+                awdlRocStage = "native-plan-slot-before-epoch";
+                return;
+            }
+            const unsigned slotIndex = rocTxPlanSlotAt(slot);
+            channel = syncPlan.channels[slotIndex];
+            awdlRocTx.planSlot = slotIndex;
+            awdlRocTx.planSlotTxAllowed = (syncPlan.txSlots & (1U << slotIndex)) != 0;
+            const unsigned nextIndex = rocSyncNextSlot(syncPlan, home, slotIndex, false, 2);
+            if (nextIndex >= 16) {
+                awdlRocResult = 0;
+                awdlRocStage = "no-permitted-plan-channel";
+                awdlRocNext = UINT64_MAX;
+                return;
+            }
+            uint64_t nextSlot = awdlRocTx.epoch + uint64_t(nextIndex) * rocTxSlotUS;
+            while (nextSlot <= slot + uint64_t(rocTxDurationTU) * 1024 + rocTxGuardUS)
+                nextSlot += rocTxPlanCycleUS;
+            awdlRocNext = nextSlot - rocTxLeadUS;
+        } else {
+            awdlRocNext += (1 + (sample - awdlRocNext) / rocTxCycleUS) * rocTxCycleUS;
+            cycle = slot >= awdlRocTx.epoch
+                ? unsigned((slot - awdlRocTx.epoch) / rocTxCycleUS) : 0;
+            awdlRocTx.planSlot = rocTxPlanSlotAt(slot);
+            ItlIwmAWDL::RocChannelPlan txPlan;
+            txPlan.first = awdlRocTxFirst;
+            txPlan.second = awdlRocTxSecond;
+            channel = rocChannelForCycle(txPlan, cycle);
+            awdlRocTx.planSlotTxAllowed = true;
+        }
+        if (!channel) {
+            awdlRocResult = 0;
+            awdlRocStage = "no-permitted-plan-channel";
+            awdlRocNext = UINT64_MAX;
+            return;
+        }
+        if (channel != awdlRocTxChannel) {
+            // The peer cache is channel-scoped: require a fresh action before
+            // admitting data after each scheduled channel change.
+            awdlRocRxPeers = {};
+            awdlRocTxChannel = channel;
+        }
+        if (sample + rocTxGuardUS >= slot) {
+            if (awdlRocTx.planSlotTxAllowed) {
+                ++awdlRocTx.missed;
+                ++awdlRocTx.missedLate;
+                awdlRocTx.missedLatePlanSlots |= rocTxPlanSlotBit(awdlRocTx.planSlot);
+                awdlRocTx.missedLastEarlyUS = ItlIwmAWDL::rocTxEarlyUS(sample, slot);
+                awdlRocTx.missedLastLateUS = ItlIwmAWDL::rocTxLatenessUS(sample, slot);
+                if (awdlRocTx.missedLastLateUS > awdlRocTx.missedMaxLateUS)
+                    awdlRocTx.missedMaxLateUS = awdlRocTx.missedLastLateUS;
+                awdlRocTx.gateMask |= rocTxGateScheduleLate;
+                awdlRocTx.lastGateMask = awdlRocTx.gateMask;
+                awdlRocTx.lastPlanSlot = awdlRocTx.planSlot;
+                awdlRocTx.lastPlanSlotTxAllowed = true;
+                awdlRocTx.lastWindowStarts = awdlRocTx.lastWindowEnds = awdlRocTx.lastWindowDwellUS = 0;
+            }
+            return;
+        }
+        awdlRocTx.slot = slot;
+        awdlRocTx.requestGp2 = gp2;
+        awdlRocTx.sampleUS = sample;
+        awdlRocTx.inWindow = 0;
+        awdlRocTx.syncSubmitted = false;
+        awdlRocTx.gateMask = 0;
+    } else {
+        awdlRocNext = sample + rocProbePeriodUS;
+    }
+    IEEE80211_ADDR_COPY(com.sc_awdl_addr, current);
+    awdlRocChannel = channel;
+    awdlRocHome = home;
+    ++awdlRocVisits;
+    awdlRocDeadline = iwm_awdl_now_us() + rocNotifyTimeoutUS;
+    awdlRocStage = "waiting-for-window";
+    awdlRoc.phase = RocWindow::Submitted;
+    const auto cmd = rocCommand(channel, IWM_AUX_STA_ID, current, gp2, duration,
+                                awdlRocTxEnabled ? rocTxDelayTU : 20);
+    struct iwm_host_cmd request = {};
+    request.id = IWM_HOT_SPOT_CMD;
+    request.flags = IWM_CMD_WANT_RESP;
+    request.len[0] = sizeof(cmd);
+    request.data[0] = &cmd;
+    request.resp_pkt_len = sizeof(struct iwm_rx_packet) + 2 * sizeof(uint32_t);
+    const int error = iwm_send_cmd(&com, &request);
+    if (epoch == awdlEpoch) {
+        const auto *packet = request.resp_pkt;
+        if (error || !packet || (packet->hdr.flags & IWM_CMD_FAILED_MSK) ||
+            iwm_rx_packet_payload_len(request.resp_pkt) != 2 * sizeof(uint32_t)) {
+            awdlRocResult = error ? error : EIO;
+            awdlRoc.phase = RocWindow::Uncertain;
+        } else {
+            uint32_t reply[2];
+            memcpy(reply, packet->data, sizeof(reply));
+            awdlRocResult = le32toh(reply[1]);
+            awdlRoc.reply(le32toh(reply[0]), le32toh(reply[1]));
+        }
+    }
+    iwm_free_resp(&com, &request);
+    if (awdlRocTxEnabled)
+        getMainCommandGate()->commandWakeup(&awdlRoc);
+}
+
+bool ItlIwm::iwm_awdl_active(struct iwm_softc *sc)
+{
+    return awdlEnabled && awdlBound && !awdlBusy && !awdlBlocked &&
+        iwm_awdl_station_channel() == sc->sc_awdl_channel &&
+        !(sc->sc_flags & (IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN));
+}
+
+int ItlIwm::iwm_awdl_mac(uint32_t action)
+{
+    struct iwm_mac_ctx_cmd cmd = {};
+    cmd.id_and_color = htole32(listenerMac);
+    cmd.action = htole32(action);
+    if (action == IWM_FW_CTXT_ACTION_ADD) {
+        cmd.mac_type = htole32(IWM_FW_MAC_TYPE_LISTENER);
+        cmd.tsf_id = htole32(IWM_TSF_ID_B);
+        IEEE80211_ADDR_COPY(cmd.node_addr, com.sc_awdl_addr);
+        static constexpr uint8_t awdlBssid[] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
+        IEEE80211_ADDR_COPY(cmd.bssid_addr, awdlBssid);
+        cmd.cck_rates = htole32(com.sc_awdl_channel == 6 ? 0x0f : 0);
+        cmd.ofdm_rates = htole32(0x15);
+        cmd.short_slot = htole32(IWM_MAC_FLG_SHORT_SLOT);
+        // PROMISC is a separate opt-in for AWDL unicast receive. Keep it off
+        // by default; the AC 9461 reported a firmware software error with this
+        // filter in use. Listener-only infrastructure copies are context-filtered.
+        cmd.filter_flags = htole32(IWM_MAC_FILTER_IN_CONTROL_AND_MGMT |
+            (awdlDataRxPromiscEnabled ? IWM_MAC_FILTER_IN_PROMISC : IWM_MAC_FILTER_ACCEPT_GRP));
+
+        // The EDCA/FIFO mapping follows the GPL iwm port by watson-a (#37 follow-up).
+        constexpr struct { uint8_t ac, fifo, aifsn; uint16_t min, max; } edca[] = {
+            {IWM_AC_BE, IWM_TX_FIFO_BE, 3, 15, 1023}, {IWM_AC_BK, IWM_TX_FIFO_BK, 7, 15, 1023},
+            {IWM_AC_VI, IWM_TX_FIFO_VI, 2, 7, 15}, {IWM_AC_VO, IWM_TX_FIFO_VO, 2, 3, 7},
+        };
+        for (const auto &entry : edca) {
+            auto &ac = cmd.ac[entry.ac];
+            ac.cw_min = htole16(entry.min);
+            ac.cw_max = htole16(entry.max);
+            ac.aifsn = entry.aifsn;
+            ac.fifos_mask = 1U << entry.fifo;
+        }
+        cmd.qos_flags = htole32(IWM_MAC_QOS_FLG_UPDATE_EDCA);
+    }
+    return iwm_send_cmd_pdu(&com, IWM_MAC_CONTEXT_CMD, 0, sizeof(cmd), &cmd);
+}
+
+int ItlIwm::iwm_awdl_binding(bool add)
+{
+    uint32_t status = 0;
+    const int result = iwm_send_binding(&com, awdlPhy, com.sc_awdl_channel == 6,
+        IWM_FW_CTXT_ACTION_MODIFY, awdlStationMac, add ? listenerMac : IWM_FW_CTXT_INVALID, &status);
+    awdlBindingStatus = status;
+    return !result && status ? EIO : result;
+}
+
+void ItlIwm::iwm_awdl_fault(int error, bool firmwareInterrupt, const char *reason)
+{
+    if (firmwareInterrupt && awdlRocEnabled && !awdlRocBlocked &&
+        awdlRoc.phase != ItlIwmAWDL::RocWindow::Idle) {
+        awdlRocBlocked = true;
+        awdlRocResult = error;
+        awdlRocStage = "firmware-fault-disabled";
+    }
+    if (!awdlEnabled || awdlBlocked || dmaDetaching ||
+        (firmwareInterrupt && !awdlBusy && !awdlMacAdded && !awdlBound))
+        return;
+    awdlBlocked = true;
+    ++awdlFaults;
+    awdlLastError = error;
+    awdlFaultReason = reason ? reason : (firmwareInterrupt ? "firmware-error" : "command-error");
+    awdlStage = firmwareInterrupt ? "firmware-fault-disabled" : "command-fault-disabled";
+    timeout_del(&awdlTimer);
+    iwm_awdl_publish();
+    // A timed-out command may have reached firmware. Reset the normal Wi-Fi driver
+    // once and keep AWDL disabled for this boot; don't guess at partial rollback.
+    if (!firmwareInterrupt && !(com.sc_flags & IWM_FLAG_SHUTDOWN))
+        task_add(systq, &com.init_task);
+}
+
+void ItlIwm::iwm_awdl_reset()
+{
+    if (!awdlEnabled)
+        return;
+    ++awdlEpoch;
+    timeout_del(&awdlTimer);
+    task_del(com.sc_nswq, &awdlTask);
+    awdlBusy = awdlBound = awdlMacAdded = false;
+    awdlReadyAt = awdlPublishAt = 0;
+    if (awdlRocEnabled) {
+        awdlRocStarts += awdlRoc.starts;
+        awdlRocEnds += awdlRoc.ends;
+        awdlRoc = {};
+        awdlRocMask = awdlRocChannel = 0;
+        awdlRocHostMask = awdlRocHostListenMask = awdlRocListenMask = 0;
+        awdlRocPlanReady = false;
+        awdlRocPlanFirst = awdlRocPlanSecond = awdlRocPlanRequestedMask = 0;
+        memset(awdlRocTxPlan, 0, sizeof(awdlRocTxPlan));
+        awdlRocTxPlanSlots = 0;
+        awdlRocPlanVersion = 0;
+        awdlRocHome = 0;
+        awdlRocNext = awdlRocReadyAt = 0;
+        iwm_awdl_roc_tx_stop();
+        awdlRocTx.stopAt = 0;
+        awdlRocTx.owned = awdlRocTx.draining = false;
+        awdlRocTx.generation = -1;
+        getMainCommandGate()->commandWakeup(&awdlRocTx);
+        getMainCommandGate()->commandWakeup(&awdlRoc);
+        if (!awdlRocBlocked)
+            awdlRocStage = "waiting-for-link";
+    }
+    com.sc_awdl_channel = 0;
+    com.sc_awdl_rx.peers = {};
+    iwm_awdl_tx_reset();
+    if (!awdlBlocked)
+        awdlStage = "waiting-for-link";
+    iwm_awdl_publish();
+}
+
+int ItlIwm::iwm_awdl_remove()
+{
+    if (!awdlMacAdded)
+        return 0;
+    if (awdlBlocked || awdlBusy)
+        return EBUSY;
+    const unsigned epoch = awdlEpoch;
+    awdlBusy = true;
+    int result = awdlTxEnabled ? iwm_awdl_tx_teardown(&com) : 0;
+    if (!result && epoch == awdlEpoch && !awdlBlocked && awdlBound)
+        result = awdlBindResult = iwm_awdl_binding(false);
+    if (!result && epoch == awdlEpoch && !awdlBlocked)
+        result = awdlMacResult = iwm_awdl_mac(IWM_FW_CTXT_ACTION_REMOVE);
+    if (epoch != awdlEpoch)
+        return ENXIO;
+    if (awdlBlocked)
+        return EBUSY;
+    awdlBusy = false;
+    if (result) {
+        iwm_awdl_fault(result);
+        return result;
+    }
+    ++awdlRemoves;
+    awdlMacAdded = awdlBound = false;
+    com.sc_awdl_channel = 0;
+    com.sc_awdl_rx.peers = {};
+    iwm_awdl_tx_reset();
+    return 0;
+}
+
+int ItlIwm::iwm_awdl_leave()
+{
+    if (!awdlEnabled)
+        return 0;
+    return getMainCommandGate()->runAction(
+        [](OSObject *, void *owner, void *, void *, void *) -> IOReturn {
+            auto *that = static_cast<ItlIwm *>(owner);
+            that->awdlReadyAt = 0;
+            if (that->awdlRocEnabled) {
+                ++that->awdlRocRevision;
+                that->awdlRocHome = 0;
+                that->awdlRocReadyAt = 0;
+                if (that->awdlRocNext == UINT64_MAX)
+                    that->awdlRocNext = 0;
+                that->iwm_awdl_roc_tx_stop();
+                that->awdlRocTx.stopAt = 0;
+                if (that->awdlRocTxEnabled) {
+                    const int drain = that->iwm_awdl_roc_drain();
+                    if (drain)
+                        return drain;
+                }
+            }
+            timeout_del(&that->awdlTimer);
+            const int result = that->iwm_awdl_remove();
+            if (!result && !that->awdlBlocked) {
+                that->awdlStage = "waiting-for-link";
+                that->iwm_awdl_publish();
+            }
+            return result;
+        }, this);
+}
+
+void ItlIwm::iwm_awdl_tick()
+{
+    if (!awdlEnabled || dmaDetaching || awdlBlocked ||
+        (com.sc_flags & (IWM_FLAG_SHUTDOWN | IWM_FLAG_HW_ERR | IWM_FLAG_RFKILL)))
+        return;
+    const uint64_t now = iwm_awdl_now_us();
+    const unsigned channel = iwm_awdl_station_channel();
+    const unsigned home = awdlRocEnabled ? iwm_awdl_associated_channel() : channel;
+    uint8_t address[IEEE80211_ADDR_LEN] = {};
+    const bool addressReady = home && itlAWDLIwmAddress(getController(), address) &&
+        memcmp(address, etheranyaddr, sizeof(address)) && !IEEE80211_IS_MULTICAST(address) &&
+        memcmp(address, com.sc_ic.ic_myaddr, sizeof(address));
+    if (awdlBound && (!addressReady || channel != com.sc_awdl_channel ||
+                      memcmp(address, com.sc_awdl_addr, sizeof(address)))) {
+        if (iwm_awdl_remove())
+            return;
+        awdlReadyAt = 0;
+    }
+    // Plan mode keeps the listener bound to the station PHY while the AUX
+    // station visits off-channel entries from macOS's sequence.
+    if (awdlRocEnabled) {
+        const bool rocReady = addressReady && itlAWDLBuildVerified();
+        const bool planDrivenRoc = awdlRocPlanEnabled;
+        if (!planDrivenRoc || awdlBound)
+            iwm_awdl_roc_tick(channel && !planDrivenRoc ? 0 : home, rocReady ? address : nullptr, now);
+        else if (awdlRocTxEnabled && awdlRoc.phase == ItlIwmAWDL::RocWindow::Running)
+            awdlRocTx.gateMask |= ItlIwmAWDL::rocTxGateListenerUnbound;
+        if (!planDrivenRoc && awdlRoc.phase != ItlIwmAWDL::RocWindow::Idle && !awdlRocBlocked) {
+            if (now >= awdlPublishAt) {
+                awdlPublishAt = now + 1000000;
+                iwm_awdl_publish();
+            }
+            iwm_awdl_arm(awdlRocTxEnabled ? 3 : 75);
+            return;
+        }
+    }
+    if (!channel) {
+        awdlReadyAt = 0;
+        awdlStage = "waiting-for-eligible-link";
+    } else if (!addressReady) {
+        awdlReadyAt = 0;
+        awdlStage = "waiting-for-awdl-address";
+    } else if (!itlAWDLBuildVerified()) {
+        awdlStage = "unverified-build";
+    } else if (!awdlBound) {
+        if (!awdlReadyAt || awdlCandidateChannel != channel ||
+            memcmp(address, awdlCandidateAddr, sizeof(address))) {
+            awdlReadyAt = now + ItlIwmAWDL::settleUS;
+            awdlCandidateChannel = channel;
+            IEEE80211_ADDR_COPY(awdlCandidateAddr, address);
+        }
+        awdlStage = "settling";
+        if (now >= awdlReadyAt && !(com.sc_flags & (IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN))) {
+            const auto *bss = reinterpret_cast<const iwm_node *>(com.sc_ic.ic_bss);
+            awdlStationMac = IWM_FW_CMD_ID_AND_COLOR(bss->in_id, bss->in_color);
+            if (awdlStationMac == listenerMac) {
+                iwm_awdl_fault(EINVAL);
+                return;
+            }
+            awdlPhy = IWM_FW_CMD_ID_AND_COLOR(bss->in_phyctxt->id, bss->in_phyctxt->color);
+            IEEE80211_ADDR_COPY(com.sc_awdl_addr, address);
+            com.sc_awdl_channel = channel;
+            awdlBusy = true;
+            const unsigned epoch = awdlEpoch;
+            auto live = [&] { return epoch == awdlEpoch && !awdlBlocked && !dmaDetaching; };
+            int result = awdlMacResult = iwm_awdl_mac(IWM_FW_CTXT_ACTION_ADD);
+            if (!live())
+                return;
+            if (!result) {
+                awdlMacAdded = true;
+                result = awdlBindResult = iwm_awdl_binding(true);
+            }
+            if (!live())
+                return;
+            if (!result && awdlTxEnabled)
+                result = awdlTxResult = iwm_awdl_tx_setup(&com, listenerMac);
+            if (!live())
+                return;
+            awdlBusy = false;
+            if (result) {
+                iwm_awdl_fault(result);
+                return;
+            }
+            awdlBound = true;
+            ++awdlAdds;
+            awdlStage = awdlTxEnabled ? "shared-phy-tx-rx" : "shared-phy-rx";
+        }
+    }
+    if (awdlTxEnabled && iwm_awdl_active(&com)) {
+        const int result = iwm_awdl_tx_tick(&com, com.sc_awdl_channel, com.sc_awdl_addr);
+        if (result) {
+            iwm_awdl_fault(result);
+            return;
+        }
+    }
+    if (awdlRocPlanEnabled && awdlBound && !awdlRocBlocked) {
+        awdlStage = awdlRocTxEnabled && ItlIwmAWDL::rocTxWindowExpired(now, awdlRocTx.stopAt)
+            ? "roc-plan-probe-complete-shared-listener" :
+            awdlRocTxEnabled ? "roc-plan-tx-rx-shared-listener" :
+            "roc-plan-rx-only-shared-listener";
+    }
+    if (now >= awdlPublishAt) {
+        awdlPublishAt = now + 1000000;
+        iwm_awdl_publish();
+    }
+    unsigned delay = awdlRocTxEnabled && awdlRoc.phase != ItlIwmAWDL::RocWindow::Idle ? 3 :
+        awdlBound && awdlTxEnabled ? 20 : 250;
+    const bool waitingForVisit = awdlRocTxEnabled ? awdlRocTx.planInitialized && awdlRocNext != UINT64_MAX :
+        awdlRocEnabled && awdlRocVisits < ItlIwmAWDL::rocMaxVisits && awdlRocNext != 0;
+    if ((awdlRocPlanEnabled || !channel) && waitingForVisit && !awdlRocBlocked &&
+        !awdlRocTx.scans && !(com.sc_flags & (IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN | IWM_FLAG_TE_ACTIVE))) {
+        const uint64_t after = iwm_awdl_now_us();
+        const uint64_t wait = awdlRocNext > after ? (awdlRocNext - after) / 1000 : 1;
+        if (wait < delay)
+            delay = wait ? unsigned(wait) : 1;
+    }
+    iwm_awdl_arm(delay);
+}
+#endif
 
 void ItlIwm::
 free()
@@ -98,6 +1178,10 @@ releaseAll()
 {
     XYLog("%s\n", __FUNCTION__);
     pci_intr_handle *intrHandler = com.ih;
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+    if (awdlTimer)
+        timeout_free(&awdlTimer);
+#endif
     if (com.sc_calib_to) {
         timeout_del(&com.sc_calib_to);
         timeout_free(&com.sc_calib_to);
