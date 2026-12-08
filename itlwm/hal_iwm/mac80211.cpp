@@ -125,9 +125,11 @@
 #include <net80211/ieee80211_priv.h>
 #include "rs.h"
 
-#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+#if defined(ITL_AWDL_NATIVE)
 #include <AWDLIwmTx.hpp>
+#endif
 
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
 extern IOReturn itlAWDLIwmBuildSyncProbe(IOEthernetController *, mbuf_t *, uint64_t, uint8_t);
 extern IOReturn itlAWDLIwmBuildRocSync(IOEthernetController *, mbuf_t *, uint64_t, uint8_t, uint64_t,
                                        uint8_t, uint8_t, const uint8_t *);
