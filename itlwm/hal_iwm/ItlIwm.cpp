@@ -108,13 +108,29 @@ attach(IOPCIDevice *device)
     }
 #if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
     int argument = 0;
-    if (PE_parse_boot_argn("-itlawdliwm", &argument, sizeof(argument))) {
-        if (!ItlIwmAWDL::target(device->configRead16(kIOPCIConfigVendorID),
-                device->configRead16(kIOPCIConfigDeviceID), device->configRead16(kIOPCIConfigSubSystemVendorID),
-                device->configRead16(kIOPCIConfigSubSystemID)) || !com.sc_fwname ||
-            strcmp(com.sc_fwname, "iwm-9000-46") || strcmp(com.sc_fwver, "46.4e1ceb39.0") || !com.sc_mqrx_supported ||
-            !isset(com.sc_enabled_capa, IWM_UCODE_TLV_CAPA_DQA_SUPPORT)) {
-            getController()->setProperty("ITLAWDLCoexStage", "unsupported-iwm-device");
+    const bool awdlForceRequested = PE_parse_boot_argn("-itlawdliwmforce", &argument, sizeof(argument));
+    if (awdlForceRequested || PE_parse_boot_argn("-itlawdliwm", &argument, sizeof(argument))) {
+        const bool targetMatch = ItlIwmAWDL::target(device->configRead16(kIOPCIConfigVendorID),
+            device->configRead16(kIOPCIConfigDeviceID), device->configRead16(kIOPCIConfigSubSystemVendorID),
+            device->configRead16(kIOPCIConfigSubSystemID));
+        const bool firmwareMatch = com.sc_fwname && !strcmp(com.sc_fwname, "iwm-9000-46") &&
+            com.sc_fwver && !strcmp(com.sc_fwver, "46.4e1ceb39.0");
+        const bool requiredFirmwareCaps = com.sc_mqrx_supported &&
+            isset(com.sc_enabled_capa, IWM_UCODE_TLV_CAPA_DQA_SUPPORT);
+        awdlForceMode = awdlForceRequested;
+        awdlDeviceMatch = targetMatch;
+        awdlFirmwareMatch = firmwareMatch;
+        // Force mode bypasses the hardware and firmware compatibility allowlist,
+        // including the MQ-RX/DQA capability gate. This is intentionally unsafe:
+        // incompatible firmware may reject a command or restart. The iwm backend
+        // and its software queue remain required because the implementation uses them.
+        if (!awdlForceRequested && (!targetMatch || !firmwareMatch || !requiredFirmwareCaps)) {
+            auto *controller = getController();
+            controller->setProperty("ITLAWDLCoexStage", !requiredFirmwareCaps ?
+                "unsupported-iwm-firmware-prerequisite" : "unsupported-iwm-device");
+            controller->setProperty("ITLAWDLCoexForceMode", awdlForceMode);
+            controller->setProperty("ITLAWDLCoexDeviceMatch", awdlDeviceMatch);
+            controller->setProperty("ITLAWDLCoexFirmwareMatch", awdlFirmwareMatch);
         } else if (com.sc_nswq) {
             task_set(&awdlTask, iwm_awdl_task, this, "iwm_awdl");
             timeout_set(&awdlTimer, iwm_awdl_timeout, this);
@@ -141,15 +157,22 @@ attach(IOPCIDevice *device)
                         selector[0] == 's' && !selector[17] && !selector[18])
                         awdlRocBeaconFingerprint = ItlIwmAWDL::beaconFingerprint(selector + 1);
                 }
-                awdlRocBlocked = !isset(com.sc_enabled_capa, IWM_UCODE_TLV_CAPA_HOTSPOT_SUPPORT) ||
+                awdlRocBlocked = !awdlForceMode &&
+                    (!isset(com.sc_enabled_capa, IWM_UCODE_TLV_CAPA_HOTSPOT_SUPPORT) ||
                     !isset(com.sc_enabled_capa, IWM_UCODE_TLV_CAPA_ULTRA_HB_CHANNELS) ||
-                    !isset(com.sc_ucode_api, IWM_UCODE_TLV_API_WIFI_MCC_UPDATE);
+                    !isset(com.sc_ucode_api, IWM_UCODE_TLV_API_WIFI_MCC_UPDATE));
                 awdlRoc = {};
                 awdlRocStage = awdlRocBlocked ? "unsupported-firmware" : "waiting-for-link";
             }
             awdlStage = awdlEnabled ? "waiting-for-link" : "no-timer";
             getController()->setProperty("ITLAWDLCoexBackend", "iwm");
             iwm_awdl_publish();
+        } else {
+            auto *controller = getController();
+            controller->setProperty("ITLAWDLCoexStage", "missing-iwm-software-queue");
+            controller->setProperty("ITLAWDLCoexForceMode", awdlForceMode);
+            controller->setProperty("ITLAWDLCoexDeviceMatch", awdlDeviceMatch);
+            controller->setProperty("ITLAWDLCoexFirmwareMatch", awdlFirmwareMatch);
         }
     }
 #endif
@@ -177,6 +200,9 @@ void ItlIwm::iwm_awdl_publish()
 {
     auto *controller = getController();
     controller->setProperty("ITLAWDLCoexAdded", awdlBound && !awdlBlocked && !awdlBusy);
+    controller->setProperty("ITLAWDLCoexForceMode", awdlForceMode);
+    controller->setProperty("ITLAWDLCoexDeviceMatch", awdlDeviceMatch);
+    controller->setProperty("ITLAWDLCoexFirmwareMatch", awdlFirmwareMatch);
     controller->setProperty("ITLAWDLCoexChannel", uint32_t(com.sc_awdl_channel), 32);
     controller->setProperty("ITLAWDLCoexStage", awdlStage);
     controller->setProperty("ITLAWDLCoexFaultReason", awdlFaultReason);

@@ -1,11 +1,12 @@
 # AC 9461 AWDL experiment
 
-This local port targets PCI `8086:9df0`, subsystem `8086:0264`, using the bundled `iwm-9000-46` firmware (`46.4e1ceb39.0`). The matching Linux firmware family may load a different build. The radio code requires the gated iwm firmware command path and a verified Tahoe or Sequoia kernel and macOS build pair. Both flags are off by default.
+This local port targets PCI `8086:9df0`, subsystem `8086:0264`, using the bundled `iwm-9000-46` firmware (`46.4e1ceb39.0`). The matching Linux firmware family may load a different build. The radio code requires the gated iwm firmware command path and a verified Tahoe or Sequoia kernel and macOS build pair. The experimental flags are off by default.
 
 | Boot arguments | Radio stage |
 | --- | --- |
 | No iwm flags | Ordinary iwm station path |
 | `-itlawdliwm` | Add a native-address listener to the station's existing PHY binding and hand matching frames up to `awdl0` |
+| `-itlawdliwmforce` | Implies `-itlawdliwm`; bypasses PCI/subsystem, exact firmware-name/version, MQ-RX/DQA and ROC feature allowlists for an unsafe attempt on any iwm-backed device. The iwm software queue, runtime channel/regulatory checks and macOS build verification still apply. |
 | `-itlawdliwm -itlawdliwmtx` | Add a listener station and dedicated DQA TX queue for fixed-channel sync and native data |
 | `-itlawdliwm -itlawdliwmroc` | On other AP channels, run a bounded receive experiment on permitted AWDL channels through the firmware's auxiliary station |
 | Above, plus `-itlawdliwmrocplan` | Follow macOS's requested AWDL channel plan using bounded auxiliary-channel visits even when the AP channel could use shared-channel listening; receive-only uses the listen mask, while TX/RX is additionally gated by the firmware TX mask |

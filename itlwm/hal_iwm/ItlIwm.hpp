@@ -525,6 +525,7 @@ private:
     CTimeout *awdlTimer;
     struct task awdlTask;
     bool awdlEnabled, awdlTxEnabled, awdlDataRxPromiscEnabled, awdlBlocked, awdlBusy, awdlMacAdded, awdlBound;
+    bool awdlForceMode, awdlDeviceMatch, awdlFirmwareMatch;
     bool awdlRxSampleEnabled;
     bool awdlRocEnabled, awdlRocBlocked, awdlRocPlanEnabled, awdlRocPlanReady;
     bool awdlRocTxEnabled, awdlRocRate24, awdlRocMapKnown;
