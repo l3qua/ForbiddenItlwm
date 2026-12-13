@@ -174,6 +174,23 @@ iwm_awdl_receive(struct iwm_softc *sc, mbuf_t m, unsigned channel, int32_t rssi,
             memcpy(rx.action_sample, bytes, rx.action_sample_length);
         }
     }
+    // M2c probe: a Block Ack action frame is not AWDL traffic and is handed to
+    // net80211 below, so parse it here purely for observability.
+    if (awdlBaEnabled && !rocFrame && frame.actionCandidate && frame.actionCategory == 3) {
+        ++awdlBaSeen;
+        const size_t baLength = trimZeroPadding(bytes, mbuf_len(m));
+        if (awdlBaSeen == 1) {
+            awdlBaSampleLen = uint8_t(MIN(baLength, sizeof(awdlBaSample)));
+            memcpy(awdlBaSample, bytes, awdlBaSampleLen);
+        }
+        AddbaAnswer baAnswer = {};
+        if (baLength >= 26 && parseAddbaAnswer(bytes, baLength, sc->sc_awdl_addr, &baAnswer)) {
+            ++awdlBaAnswers;
+            awdlBaStatus = baAnswer.status;
+            awdlBaToken = baAnswer.token;
+            awdlBaAccepted = baAnswer.status == 0 && baAnswer.immediate;
+        }
+    }
     switch (frame.kind) {
         case IwmRxKind::Station:
             if (frame.actionCandidate && frame.actionResult == ParseResult::NotAWDL && !rocFrame)
@@ -213,6 +230,20 @@ iwm_awdl_receive(struct iwm_softc *sc, mbuf_t m, unsigned channel, int32_t rssi,
     } else if (!peers.known(bytes + 10, nowNs)) {
         ++rx.data_unknown_peer;
         return true;
+    }
+    // M1: feed the shared timeline. Sync frames carry the peer's windows; data
+    // from the same peer calibrates which entries it is really awake in.
+    if (!rocFrame)
+        iwm_aw_sync_note(bytes, frame.length, channel, nowNs / 1000);
+    // M2c probe: the peer's answer to our ADDBA request over AWDL.
+    if (action && awdlBaEnabled && !rocFrame) {
+        AddbaAnswer answer = {};
+        if (parseAddbaAnswer(bytes, frame.length, sc->sc_awdl_addr, &answer)) {
+            ++awdlBaAnswers;
+            awdlBaStatus = answer.status;
+            awdlBaToken = answer.token;
+            awdlBaAccepted = answer.status == 0 && answer.immediate;
+        }
     }
 
     mbuf_t copy = nullptr;

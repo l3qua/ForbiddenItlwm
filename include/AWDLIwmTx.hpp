@@ -50,6 +50,10 @@ inline IwmTxFrame classifyIwmTx(const uint8_t *frame, size_t length, const uint8
         return IwmTxFrame::Invalid;
 
     if (frame[0] == 0xd0) {
+        // Block Ack action frames (category 3) carry no AWDL sync element, but
+        // they are ordinary management frames for rate and antenna purposes.
+        if (length >= 26 && frame[24] == 3)
+            return IwmTxFrame::Action;
         ActionFrame action{};
         return parseAction(frame, length, &action) == ParseResult::Valid && action.hasSync
             ? IwmTxFrame::Action : IwmTxFrame::Invalid;
