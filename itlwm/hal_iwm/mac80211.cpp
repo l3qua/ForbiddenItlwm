@@ -2395,6 +2395,16 @@ iwm_awdl_tx_submit(struct iwm_softc *sc, mbuf_t packet, const uint8_t *address)
         mbuf_setlen(packet, qlen + 2);
         mbuf_pkthdr_setlen(packet, qlen + 2);
     }
+    // Sequence control: injected frames reach the device queue without the
+    // station path that normally stamps a TID sequence number, so a constant
+    // seq in the buffer makes the peer MAC drop everything after the first
+    // frame as a duplicate while still ACKing at the radio level. Stamp our own
+    // counter and let it wrap inside the 12-bit field.
+    if (kind != ItlAWDL::IwmTxFrame::Action && mbuf_len(packet) >= 24) {
+        const uint16_t seq = (uint16_t)((awdlDataSeq++ & 0x0fff) << IEEE80211_SEQ_SEQ_SHIFT);
+        frameBytes[22] = (uint8_t)(seq & 0xff);
+        frameBytes[23] = (uint8_t)(seq >> 8);
+    }
     const uint8_t preferred = IEEE80211_IS_CHAN_2GHZ(bss->ni_chan) && !iwm_coex_is_shared_ant_avail(sc)
         ? sc->non_shared_ant : 0;
     const uint8_t antenna = ItlAWDL::iwmTxAntenna(iwm_fw_valid_tx_ant(sc), preferred);
@@ -2417,7 +2427,8 @@ iwm_awdl_tx_submit(struct iwm_softc *sc, mbuf_t packet, const uint8_t *address)
     const bool ht = awdlHtEnabled && kind == ItlAWDL::IwmTxFrame::UnicastData;
     const bool ampdu = awdlBaEnabled && awdlBaAccepted &&
         kind == ItlAWDL::IwmTxFrame::UnicastData;
-    const int err = iwm_tx(sc, packet, node, EDCA_AC_BE, rateIndex, antenna, 0, ampdu, ht);
+    const int err = iwm_tx(sc, packet, node, awdlTxVo && kind != ItlAWDL::IwmTxFrame::Action
+        ? EDCA_AC_VO : EDCA_AC_BE, rateIndex, antenna, 0, ampdu, ht);
     if (err) {
         ieee80211_release_node(&sc->sc_ic, node);
         return err;
@@ -2742,11 +2753,14 @@ iwm_mac_ctxt_cmd_common(struct iwm_softc *sc, struct iwm_node *in,
     
     if (ic->ic_opmode == IEEE80211_M_MONITOR)
         cmd->mac_type = htole32(IWM_FW_MAC_TYPE_LISTENER);
+    else if (apMacType && action == IWM_FW_CTXT_ACTION_ADD)
+        cmd->mac_type = htole32((uint32_t)apMacType);   /* AP 探针：临时替换类型 */
     else if (ic->ic_opmode == IEEE80211_M_STA)
         cmd->mac_type = htole32(IWM_FW_MAC_TYPE_BSS_STA);
     else
         panic("unsupported operating mode %d\n", ic->ic_opmode);
-    cmd->tsf_id = htole32(IWM_TSF_ID_A);
+    /* AP/GO 探针用独立 TSF（站点占 A），避免两个上下文抢同一个 TSF 资源。 */
+    cmd->tsf_id = htole32(apMacType ? IWM_TSF_ID_B : IWM_TSF_ID_A);
     
     IEEE80211_ADDR_COPY(cmd->node_addr, ic->ic_myaddr);
     if (ic->ic_opmode == IEEE80211_M_MONITOR) {
@@ -2755,6 +2769,9 @@ iwm_mac_ctxt_cmd_common(struct iwm_softc *sc, struct iwm_node *in,
     }
     
     IEEE80211_ADDR_COPY(cmd->bssid_addr, in->in_macaddr);
+    if (apMacType && action == IWM_FW_CTXT_ACTION_ADD)
+        /* 探针：AP/IBSS/PIBSS 的 BSSID 都是本机地址 */
+        IEEE80211_ADDR_COPY(cmd->bssid_addr, ic->ic_myaddr);
     iwm_ack_rates(sc, in, &cck_ack_rates, &ofdm_ack_rates);
     cmd->cck_rates = htole32(cck_ack_rates);
     cmd->ofdm_rates = htole32(ofdm_ack_rates);
@@ -2870,6 +2887,27 @@ iwm_mac_ctxt_cmd(struct iwm_softc *sc, struct iwm_node *in, uint32_t action,
                                     IWM_MAC_FILTER_IN_BEACON |
                                     IWM_MAC_FILTER_IN_PROBE_REQUEST |
                                     IWM_MAC_FILTER_IN_CRC32);
+    } else if (apMacType && action == IWM_FW_CTXT_ACTION_ADD) {
+        /*
+         * 探针：GO 按 iwlwifi iwl_mvm_mac_ctxt_cmd_fill_ap() 填 ap 分支；
+         * IBSS/PIBSS 的 union 布局不同，保持全零即可。
+         * 过滤标志对三种类型都开 PROBE_REQUEST/BEACON，与 AP 语义一致。
+         */
+        cmd.filter_flags |= htole32(IWM_MAC_FILTER_IN_PROBE_REQUEST |
+                                    IWM_MAC_FILTER_IN_BEACON);
+        cmd.ac[IWM_TX_FIFO_VO].fifos_mask |= (1 << IWM_TX_FIFO_MCAST);
+        if (apMacType == IWM_FW_MAC_TYPE_GO) {
+            /* Linux 只在 ADD 时给 beacon_time 填当前系统时间；填 0 会让固件
+             * 拿 TBTT 相对 0 去算，是典型的 assert 来源。 */
+            cmd.ap.beacon_time = htole32((uint32_t)iwmAwdlTxUptimeUS());
+            cmd.ap.beacon_tsf = 0;
+            cmd.ap.bi = htole32(100);
+            cmd.ap.bi_reciprocal = htole32(iwm_reciprocal(100));
+            cmd.ap.dtim_interval = htole32(100 * 2);
+            cmd.ap.dtim_reciprocal = htole32(iwm_reciprocal(100 * 2));
+            cmd.ap.mcast_qid = htole32(0);
+            cmd.ap.beacon_template = htole32(in->in_id);
+        }
     } else if (!assoc || !ni->ni_associd || !ni->ni_dtimperiod)
     /*
      * Allow beacons to pass through as long as we are not
@@ -2992,6 +3030,56 @@ iwm_auth(struct iwm_softc *sc)
     IEEE80211_ADDR_COPY(in->in_macaddr, in->in_ni.ni_macaddr);
     
     err = iwm_mac_ctxt_cmd(sc, in, IWM_FW_CTXT_ACTION_ADD, 0);
+    if (apMacType) {
+        /*
+         * v5：只问 GO，不再趟 IBSS。
+         *
+         * 两个此前的错误被修掉：
+         *  1) 上一版三类循环在 IBSS 就 break，GO 其实一次都没发出去过；
+         *  2) 上一版复用 in 的 in_id/in_color 再 ADD 一个 MAC 上下文，等于给
+         *     固件两个 id 相同的上下文——这在 iwlwifi 里是经典的 assert 触发
+         *     条件（每个 vif 有独立 mvmvif->id）。这里改用独立的 id=1/color=1
+         *     和独立 phy 上下文槽 1。
+         */
+        apMacType = IWM_FW_MAC_TYPE_GO;
+        struct iwm_phy_ctxt *pphy = &sc->sc_phyctxt[1];
+        const uint64_t epoch = dmaEpoch;
+        const int generation = sc->sc_generation;
+        /*
+         * v6：不再 MODIFY phy 上下文槽 1——实测那一条 PHY_CONTEXT_CMD 就会让
+         * 固件复位（CapBoundCDB=0 走的是 MODIFY 分支）。槽 1 在 init 里已经
+         * ADD 过并挂在默认信道上，这里直接引用它，只测 MAC 上下文本身。
+         */
+        const int phyErr = 0;
+        int goErr = -1;
+        if (!phyErr) {
+            const uint16_t saveId = in->in_id;
+            const uint16_t saveColor = in->in_color;
+            struct iwm_phy_ctxt *savePhy = in->in_phyctxt;
+            in->in_id = 1;
+            in->in_color = 1;
+            in->in_phyctxt = pphy;
+            goErr = iwm_mac_ctxt_cmd(sc, in, IWM_FW_CTXT_ACTION_ADD, 0);
+            if (!goErr)
+                iwm_mac_ctxt_cmd(sc, in, IWM_FW_CTXT_ACTION_REMOVE, 0);
+            in->in_id = saveId;
+            in->in_color = saveColor;
+            in->in_phyctxt = savePhy;
+        }
+        const int reset = (dmaEpoch != epoch || generation != sc->sc_generation) ? 1 : 0;
+        apMacType = 0;
+        XYLog("%s: GO probe phy=%d go=%d reset=%d\n",
+              DEVNAME(sc), phyErr, goErr, reset);
+        err = iwm_mac_ctxt_cmd(sc, in, IWM_FW_CTXT_ACTION_ADD, 0);
+        XYLog("%s: STA mac ctxt rebuild after GO probe: err=%d\n", DEVNAME(sc), err);
+
+        auto *ctl = getController();
+        ctl->setProperty("ITLAWDLAPGoPhyErr", (uint32_t)phyErr, 32);
+        ctl->setProperty("ITLAWDLAPGoErr", (uint32_t)goErr, 32);
+        ctl->setProperty("ITLAWDLAPGoReset", (uint32_t)reset, 32);
+        ctl->setProperty("ITLAWDLAPMacRebuildErr", (uint32_t)err, 32);
+        ctl->setProperty("ITLAWDLAPMacDone", (uint32_t)1, 32);
+    }
     if (err) {
         XYLog("%s: could not add MAC context (error %d)\n",
               DEVNAME(sc), err);

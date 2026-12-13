@@ -108,6 +108,16 @@ attach(IOPCIDevice *device)
     }
 #if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
     int argument = 0;
+    {
+        if (PE_parse_boot_argn("-itlawdlapgo", &argument, sizeof(argument)))
+            apMacType = IWM_FW_MAC_TYPE_GO;
+        else if (PE_parse_boot_argn("-itlawdlappibss", &argument, sizeof(argument)))
+            apMacType = IWM_FW_MAC_TYPE_PIBSS;
+        else if (PE_parse_boot_argn("-itlawdlapibss", &argument, sizeof(argument)))
+            apMacType = IWM_FW_MAC_TYPE_IBSS;
+        if (apMacType)
+            XYLog("AP mac_type probe armed: type=%d\n", apMacType);
+    }
     const bool awdlForceRequested = PE_parse_boot_argn("-itlawdliwmforce", &argument, sizeof(argument));
     if (awdlForceRequested || PE_parse_boot_argn("-itlawdliwm", &argument, sizeof(argument))) {
         const bool targetMatch = ItlIwmAWDL::target(device->configRead16(kIOPCIConfigVendorID),
@@ -157,6 +167,27 @@ attach(IOPCIDevice *device)
                 PE_parse_boot_argn("-itlawdliwmht", &argument, sizeof(argument));
             awdlAwSyncEnabled = awdlEnabled &&
                 PE_parse_boot_argn("-itlawdliwmawsync", &argument, sizeof(argument));
+            /* M5 停顿自愈：默认开，-itlawdliwmnostallrec 关闭。 */
+            awdlStallRecoverEnabled =
+                !PE_parse_boot_argn("-itlawdliwmnostallrec", &argument, sizeof(argument));
+            /* TXOP 突发：-itlwtxop=<微秒> 给 EDCA 填 txop，-itlawdliwmvo 把数据放 VO。
+             * PE_parse_boot_argn 对 -itlawdliwm* 这串名字会做前缀吞并，实测
+             * 用 -itlawdliwmtxop / -itlawdliwmxtxop 都只能拿回布尔 1；改成
+             * 无关前缀 -itlwtxop 并用字符串解析取值。 */
+            awdlTxVo = awdlTxEnabled &&
+                PE_parse_boot_argn("-itlawdliwmvo", &argument, sizeof(argument));
+            char txopArg[32] = {};
+            if (PE_parse_boot_argn("-itlwtxop", txopArg, sizeof(txopArg))) {
+                const char *val = strchr(txopArg, '=');
+                const unsigned long v = strtoul(val ? val + 1 : txopArg, nullptr, 10);
+                if (v > 0 && v <= 8160)
+                    awdlTxopUS = (unsigned)v;
+            }
+            /* 兜底：开了 VO 但没给 txop 值也走 3008，免得只测到一半变量。 */
+            if (awdlTxVo && !awdlTxopUS)
+                awdlTxopUS = 3008;
+            /* GO 隔离探针：在 LISTENER 上下文上只换 mac_type。 */
+            apGoProbe2 = PE_parse_boot_argn("-itlawdlapgo2", &argument, sizeof(argument));
             awdlAwSyncSched = {};
             // Entry 0 = extended AW 0, as the wire format defines and as iwx's
             // iface161 policy assumes until 300 frames calibrate it. A refutation
@@ -184,6 +215,13 @@ attach(IOPCIDevice *device)
             }
             awdlStage = awdlEnabled ? "waiting-for-link" : "no-timer";
             getController()->setProperty("ITLAWDLCoexBackend", "iwm");
+            /* 固件能力位：AP/热点是否在固件声明支持范围内 */
+            getController()->setProperty("ITLAWDLAPCapHotspot",
+                (uint32_t)(isset(com.sc_enabled_capa, IWM_UCODE_TLV_CAPA_HOTSPOT_SUPPORT) ? 1 : 0), 32);
+            getController()->setProperty("ITLAWDLAPCapUltraHB",
+                (uint32_t)(isset(com.sc_enabled_capa, IWM_UCODE_TLV_CAPA_ULTRA_HB_CHANNELS) ? 1 : 0), 32);
+            getController()->setProperty("ITLAWDLAPCapBoundCDB",
+                (uint32_t)(isset(com.sc_enabled_capa, IWM_UCODE_TLV_CAPA_BINDING_CDB_SUPPORT) ? 1 : 0), 32);
             iwm_awdl_publish();
         } else {
             auto *controller = getController();
@@ -237,6 +275,9 @@ void ItlIwm::iwm_awdl_publish()
     iwm_aw_sync_publish();
     controller->setProperty("ITLAWDLCoexAdds", awdlAdds, 32);
     controller->setProperty("ITLAWDLCoexRecovers", awdlRecovers, 32);
+    controller->setProperty("ITLAWDLCoexTxopUS", awdlTxopUS, 32);
+    controller->setProperty("ITLAWDLCoexDataSeq", awdlDataSeq, 32);
+    controller->setProperty("ITLAWDLCoexTxOnVo", (uint32_t)(awdlTxVo ? 1 : 0), 32);
     controller->setProperty("ITLAWDLIwmHt", awdlHtEnabled);
     controller->setProperty("ITLAWDLCoexRemoves", awdlRemoves, 32);
     controller->setProperty("ITLAWDLCoexFaults", awdlFaults, 32);
@@ -1030,8 +1071,32 @@ int ItlIwm::iwm_awdl_mac(uint32_t action)
             ac.cw_max = htole16(entry.max);
             ac.aifsn = entry.aifsn;
             ac.fifos_mask = 1U << entry.fifo;
+            /* txop 为 0 时行为与原来等价：每帧重新竞争介质。 */
+            ac.edca_txop = htole16((uint16_t)awdlTxopUS);
         }
         cmd.qos_flags = htole32(IWM_MAC_QOS_FLG_UPDATE_EDCA);
+
+        // 隔离实验：其余字段与 LISTENER 完全相同，唯一改动是 mac_type 这一个字。
+        if (apGoProbe2 && !apGo2Done) {
+            cmd.mac_type = htole32(IWM_FW_MAC_TYPE_GO);
+            const uint64_t epoch = dmaEpoch;
+            const int generation = com.sc_generation;
+            apGo2Err = iwm_send_cmd_pdu(&com, IWM_MAC_CONTEXT_CMD, 0, sizeof(cmd), &cmd);
+            apGo2Reset = (dmaEpoch != epoch || generation != com.sc_generation) ? 1 : 0;
+            if (!apGo2Err && !apGo2Reset) {
+                struct iwm_mac_ctx_cmd rm = {};
+                rm.id_and_color = htole32(listenerMac);
+                rm.action = htole32(IWM_FW_CTXT_ACTION_REMOVE);
+                iwm_send_cmd_pdu(&com, IWM_MAC_CONTEXT_CMD, 0, sizeof(rm), &rm);
+            }
+            apGo2Done = true;
+            if (auto *c = getController()) {
+                c->setProperty("ITLAWDLAPGo2Err", (uint32_t)apGo2Err, 32);
+                c->setProperty("ITLAWDLAPGo2Reset", (uint32_t)apGo2Reset, 32);
+                c->setProperty("ITLAWDLAPGo2Done", (uint32_t)1, 32);
+            }
+            cmd.mac_type = htole32(IWM_FW_MAC_TYPE_LISTENER);
+        }
     }
     return iwm_send_cmd_pdu(&com, IWM_MAC_CONTEXT_CMD, 0, sizeof(cmd), &cmd);
 }
@@ -1211,7 +1276,7 @@ void ItlIwm::iwm_awdl_tick()
     // healthy, but completions stop while frames are still being submitted.
     // Tearing the context down makes the next tick rebuild it, which is exactly
     // what toggling AirDrop by hand does.
-    if (awdlBound && awdlTxEnabled && !awdlBusy && !awdlBlocked && !dmaDetaching &&
+    if (awdlStallRecoverEnabled && awdlBound && awdlTxEnabled && !awdlBusy && !awdlBlocked && !dmaDetaching &&
         awdlTx.lastData && now - awdlTx.lastData < 10000000 &&
         awdlLastCompleteUS && now - awdlLastCompleteUS > 3000000 &&
         awdlRecovers < 20) {

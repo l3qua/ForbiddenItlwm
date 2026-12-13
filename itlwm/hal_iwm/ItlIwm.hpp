@@ -537,6 +537,7 @@ private:
     bool awdlRxSampleEnabled;
     bool awdlRocEnabled, awdlRocBlocked, awdlRocPlanEnabled, awdlRocPlanReady;
     bool awdlRocTxEnabled, awdlRocRate24, awdlRocMapKnown;
+    int apMacType = 0;   // AP 模式可行性探针：0=关，3=PIBSS，4=IBSS，8=GO
     ItlIwmAWDL::RocWindow awdlRoc;
     ItlIwmAWDL::RocMccProfile awdlRocMcc;
     ItlAWDL::IwmRxPeers awdlRocRxPeers;
@@ -609,6 +610,19 @@ private:
         uint8_t lastTryCount = 0;
     } awdlRocTx;
     unsigned awdlEpoch, awdlAdds, awdlRemoves, awdlFaults, awdlRecovers = 0;
+    // M5 stall recovery rebuilds the context when completions go quiet. l3qua
+    // reports it breaks AirDrop on the AC 9461 and that disabling it restores
+    // transfers, so it is now opt-out via -itlawdliwmnostallrec.
+    bool awdlStallRecoverEnabled = true;
+    // TXOP bursting: with edca_txop = 0 every MPDU pays a fresh backoff/SIFS
+    // round, which is why one 1500 B frame costs ~813 us at 54 Mbps. A non-zero
+    // TXOP lets the firmware keep the medium across several frames.
+    unsigned awdlDataSeq = 0;
+    bool awdlTxVo = false;
+    unsigned awdlTxopUS = 0;
+    // 隔离实验：在已验证成功的 AWDL LISTENER 上下文上，仅把 mac_type 换成 GO。
+    bool apGoProbe2 = false, apGo2Done = false;
+    int apGo2Err = 0, apGo2Reset = 0;
     uint64_t awdlLastCompleteUS = 0;
     unsigned awdlCandidateChannel;
     uint8_t awdlCandidateAddr[IEEE80211_ADDR_LEN];
