@@ -149,6 +149,24 @@ attach(IOPCIDevice *device)
             awdlRocRate24 = awdlRocTxEnabled &&
                 PE_parse_boot_argn("-itlawdliwmrocrate24", &argument, sizeof(argument));
             awdlRxSampleEnabled = PE_parse_boot_argn("-itlawdliwmrxsample", &argument, sizeof(argument));
+            awdlRate54 = awdlTxEnabled &&
+                PE_parse_boot_argn("-itlawdliwmrate54", &argument, sizeof(argument));
+            awdlBaEnabled = awdlTxEnabled &&
+                PE_parse_boot_argn("-itlawdliwmba", &argument, sizeof(argument));
+            awdlHtEnabled = awdlTxEnabled &&
+                PE_parse_boot_argn("-itlawdliwmht", &argument, sizeof(argument));
+            awdlAwSyncEnabled = awdlEnabled &&
+                PE_parse_boot_argn("-itlawdliwmawsync", &argument, sizeof(argument));
+            awdlAwSyncSched = {};
+            // Entry 0 = extended AW 0, as the wire format defines and as iwx's
+            // iface161 policy assumes until 300 frames calibrate it. A refutation
+            // turns the assumption off and the gate falls back to blind sending.
+            awdlAwSyncSched.assumeZero = true;
+            awdlAwSyncSched.reset();
+            memset(awdlAwSyncAddr, 0, sizeof(awdlAwSyncAddr));
+            awdlAwSyncHeardUS = 0;
+            awdlAwSyncSent = awdlAwSyncDefer = awdlAwSyncUnknown = 0;
+            awdlAwSyncLate = awdlAwSyncReset = 0;
             if (awdlRocEnabled) {
                 if (!awdlTxEnabled && !awdlRocTxEnabled) {
                     // A leading 's' makes the boot argument unambiguously a string.
@@ -186,6 +204,10 @@ extern bool itlAWDLIwmChannelPlan(uint8_t *, uint32_t *);
 
 namespace {
 constexpr uint32_t listenerMac = IWM_FW_CMD_ID_AND_COLOR(1, 0);
+// M1: aim this far into the peer's availability window, and never hold a frame
+// longer than one AW period waiting for the next one.
+constexpr uint64_t kAwSyncWindowUS = 2000;
+constexpr uint64_t kAwSyncMaxWaitUS = 8000;
 
 uint64_t iwm_awdl_now_us()
 {
@@ -212,7 +234,10 @@ void ItlIwm::iwm_awdl_publish()
     controller->setProperty("ITLAWDLCoexBindStatus", awdlBindingStatus, 32);
     controller->setProperty("ITLAWDLCoexTxSetupResult", uint32_t(awdlTxResult), 32);
     controller->setProperty("ITLAWDLCoexLastError", uint32_t(awdlLastError), 32);
+    iwm_aw_sync_publish();
     controller->setProperty("ITLAWDLCoexAdds", awdlAdds, 32);
+    controller->setProperty("ITLAWDLCoexRecovers", awdlRecovers, 32);
+    controller->setProperty("ITLAWDLIwmHt", awdlHtEnabled);
     controller->setProperty("ITLAWDLCoexRemoves", awdlRemoves, 32);
     controller->setProperty("ITLAWDLCoexFaults", awdlFaults, 32);
     controller->setProperty("ITLAWDLCoexRxDataPromisc", awdlDataRxPromiscEnabled);
@@ -330,6 +355,79 @@ void ItlIwm::iwm_awdl_publish()
     iwm_awdl_publish_rx(&com);
     if (awdlTxEnabled)
         iwm_awdl_tx_publish();
+}
+
+// M1: learn the peer's own availability windows from its sync frames. The
+// listener has no timeline of its own today, so transmissions are blind; this
+// feeds the shared PeerSchedule from the same parser iwx uses.
+void ItlIwm::iwm_aw_sync_note(const uint8_t *frame, size_t length, unsigned channel, uint64_t nowUS)
+{
+    if (!awdlAwSyncEnabled || !frame || length < 24)
+        return;
+    ItlAWDL::PeerSyncInfo info = {};
+    const bool sync = ItlAWDL::peerSyncFromAction(frame, length, &info);
+    const uint8_t *source = frame + 10; // addr2: the station that sent this frame
+    if (!sync) {
+        // Data from the known peer still says which entries it is awake in; that
+        // is what calibrates the offset instead of trusting entry 0.
+        if (memcmp(source, awdlAwSyncAddr, sizeof(awdlAwSyncAddr)) == 0)
+            awdlAwSyncSched.notePeerFrame(nowUS, uint8_t(channel));
+        return;
+    }
+    if (memcmp(source, awdlAwSyncAddr, sizeof(awdlAwSyncAddr)) != 0) {
+        memcpy(awdlAwSyncAddr, source, sizeof(awdlAwSyncAddr));
+        awdlAwSyncSched.reset();
+        ++awdlAwSyncReset;
+    }
+    awdlAwSyncSched.note(info, nowUS, uint8_t(channel));
+    awdlAwSyncSched.notePeerFrame(nowUS, uint8_t(channel));
+    awdlAwSyncHeardUS = nowUS;
+}
+
+// Returns true when the caller should hold the frame: the peer is known, its
+// schedule is fresh, and we are outside its window. Anything unknown lets the
+// frame go out exactly as it does today, so this can never be worse than blind.
+bool ItlIwm::iwm_aw_sync_wait(uint64_t nowUS, uint64_t *waitUS)
+{
+    if (!awdlAwSyncEnabled || !waitUS)
+        return false;
+    // Same gate iwx uses: away entries and "on our channel but past the first
+    // window" are both worth waiting for, within the cap below.
+    const auto gate = awdlAwSyncSched.sendGate(nowUS, true, kAwSyncWindowUS);
+    if (gate == ItlAWDL::PeerSchedule::SendGate::Open)
+        return false;
+    const uint64_t wait = awdlAwSyncSched.usUntilPresentAw(nowUS, false);
+    if (wait == 0 || wait > kAwSyncMaxWaitUS) {
+        ++awdlAwSyncLate;
+        return false;
+    }
+    *waitUS = wait;
+    ++awdlAwSyncDefer;
+    return true;
+}
+
+void ItlIwm::iwm_aw_sync_publish()
+{
+    auto *controller = getController();
+    const uint64_t now = awdlAwSyncHeardUS ? iwm_awdl_now_us() : 0;
+    controller->setProperty("ITLAWDLIwmAwSyncEnabled", awdlAwSyncEnabled);
+    controller->setProperty("ITLAWDLIwmAwSyncKnown", awdlAwSyncSched.known());
+    controller->setProperty("ITLAWDLIwmAwSyncAwUS", uint64_t(awdlAwSyncSched.awUS()), 64);
+    controller->setProperty("ITLAWDLIwmAwSyncEntryOffset", uint32_t(awdlAwSyncSched.entryOffset()), 32);
+    controller->setProperty("ITLAWDLIwmAwSyncPresent", uint32_t(awdlAwSyncSched.presentEntries()), 32);
+    char sequence[64] = {};
+    size_t used = 0;
+    for (unsigned k = 0; k < 16 && used + 4 < sizeof(sequence); ++k)
+        used += size_t(snprintf(sequence + used, sizeof(sequence) - used, k ? " %u" : "%u",
+                                unsigned(awdlAwSyncSched.channels[k])));
+    controller->setProperty("ITLAWDLIwmAwSyncSeq", sequence);
+    controller->setProperty("ITLAWDLIwmAwSyncStaleUS",
+        uint32_t(now > awdlAwSyncHeardUS ? now - awdlAwSyncHeardUS : 0), 32);
+    controller->setProperty("ITLAWDLIwmAwSyncSent", awdlAwSyncSent, 32);
+    controller->setProperty("ITLAWDLIwmAwSyncDefer", awdlAwSyncDefer, 32);
+    controller->setProperty("ITLAWDLIwmAwSyncUnknown", awdlAwSyncUnknown, 32);
+    controller->setProperty("ITLAWDLIwmAwSyncLate", awdlAwSyncLate, 32);
+    controller->setProperty("ITLAWDLIwmAwSyncResets", awdlAwSyncReset, 32);
 }
 
 void ItlIwm::iwm_awdl_timeout(void *arg)
@@ -1108,6 +1206,21 @@ void ItlIwm::iwm_awdl_tick()
             return;
         }
     }
+    // M5: a transfer can freeze with the peer's feedback gone. Nothing on our
+    // side is dropped (every RX counter stays at zero) and the station link is
+    // healthy, but completions stop while frames are still being submitted.
+    // Tearing the context down makes the next tick rebuild it, which is exactly
+    // what toggling AirDrop by hand does.
+    if (awdlBound && awdlTxEnabled && !awdlBusy && !awdlBlocked && !dmaDetaching &&
+        awdlTx.lastData && now - awdlTx.lastData < 10000000 &&
+        awdlLastCompleteUS && now - awdlLastCompleteUS > 3000000 &&
+        awdlRecovers < 20) {
+        ++awdlRecovers;
+        awdlStage = "stall-recover";
+        iwm_awdl_remove();
+        iwm_awdl_arm(1);
+        return;
+    }
     if (!channel) {
         awdlReadyAt = 0;
         awdlStage = "waiting-for-eligible-link";
@@ -1161,6 +1274,9 @@ void ItlIwm::iwm_awdl_tick()
         }
     }
     if (awdlTxEnabled && iwm_awdl_active(&com)) {
+        const int baResult = awdlBaEnabled ? iwm_awdl_ba_request(&com) : 0;
+        if (awdlBaEnabled && awdlBaAccepted && !awdlBaStaApplied)
+            iwm_awdl_ba_apply(&com);
         const int result = iwm_awdl_tx_tick(&com, com.sc_awdl_channel, com.sc_awdl_addr);
         if (result) {
             iwm_awdl_fault(result);
@@ -1179,6 +1295,20 @@ void ItlIwm::iwm_awdl_tick()
     }
     unsigned delay = awdlRocTxEnabled && awdlRoc.phase != ItlIwmAWDL::RocWindow::Idle ? 3 :
         awdlBound && awdlTxEnabled ? 20 : 250;
+    // A 20 ms tick with four frames per tick caps the listener near 300 KB/s.
+    // While AirDrop is actually moving data, tick at 2 ms so the queue drains at
+    // the rate the peer's windows allow; fall back to 20 ms when it goes quiet.
+    if (awdlBound && awdlTxEnabled) {
+        const uint64_t lastData = awdlTx.lastData;
+        // Holding the fast cadence for 10 s keeps an AirDrop pause from dropping
+        // the tick back to the 20 ms / 4 frame crawl, which a pause-then-resume
+        // pattern would otherwise pay for on every cycle.
+        // 2 ms and 8 frames per tick leaves room in the timeline for the peer's
+        // feedback frames; a 1 ms / 48 frame burst starves them and the transfer
+        // stalls around 30 MB with both directions idle.
+        if (lastData && iwm_awdl_now_us() - lastData < 10000000)
+            delay = 2;
+    }
     const bool waitingForVisit = awdlRocTxEnabled ? awdlRocTx.planInitialized && awdlRocNext != UINT64_MAX :
         awdlRocEnabled && awdlRocVisits < ItlIwmAWDL::rocMaxVisits && awdlRocNext != 0;
     if ((awdlRocPlanEnabled || !channel) && waitingForVisit && !awdlRocBlocked &&

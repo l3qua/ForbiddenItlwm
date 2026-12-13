@@ -138,7 +138,7 @@ extern bool itlAWDLServiceTransmit(IOEthernetController *);
 
 namespace {
 constexpr int kIwmAwdlTxQueue = IWM_DQA_INJECT_MONITOR_QUEUE;
-constexpr int kIwmAwdlTxWindow = 8;
+constexpr int kIwmAwdlTxWindow = 64;
 constexpr uint64_t kIwmAwdlTxTimeoutUS = 2000000;
 
 uint64_t iwmAwdlTxUptimeUS()
@@ -1724,7 +1724,8 @@ iwm_tx_fill_cmd(struct iwm_softc *sc, struct iwm_node *in,
 #define TB0_SIZE 20
 int ItlIwm::
 iwm_tx(struct iwm_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac,
-       int awdlRateIndex, uint8_t awdlAntenna, uint32_t rocLifetime)
+       int awdlRateIndex, uint8_t awdlAntenna, uint32_t rocLifetime, bool awdlAmpdu,
+       bool awdlHt)
 {
     struct ieee80211com *ic = &sc->sc_ic;
     struct iwm_node *in = (struct iwm_node *)ni;
@@ -1785,6 +1786,11 @@ iwm_tx(struct iwm_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac,
     else
         qid = ac;
     
+    // A QoS data frame on the AWDL queue names its own TID; without this the
+    // command always says "no QoS" and the firmware has no TID to aggregate.
+    if (awdl && hasqos && type == IEEE80211_FC0_TYPE_DATA)
+        tid = ieee80211_get_qos(wh) & IEEE80211_QOS_TID;
+
     if (!awdl && hasqos) {
         struct ieee80211_tx_ba *ba;
         uint16_t qos = ieee80211_get_qos(wh);
@@ -1832,8 +1838,16 @@ iwm_tx(struct iwm_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac,
     
     if (awdl) {
         rinfo = &iwl_rates[awdlRateIndex];
-        tx->rate_n_flags = htole32((uint32_t(awdlAntenna) << IWM_RATE_MCS_ANT_POS) |
-                                  iwl_mvm_mac80211_idx_to_hwrate(awdlRateIndex));
+        if (awdlHt) {
+            // 11n MCS7, single stream, 20 MHz: the station is already configured
+            // FAT_EN_20MHZ | MIMO_EN_SISO, so only the rate field changes. HT is
+            // bit 8, the MCS index lives in the low three bits.
+            tx->rate_n_flags = htole32((uint32_t(awdlAntenna) << IWM_RATE_MCS_ANT_POS) |
+                                       RATE_MCS_HT_MSK | 7U);
+        } else {
+            tx->rate_n_flags = htole32((uint32_t(awdlAntenna) << IWM_RATE_MCS_ANT_POS) |
+                                       iwl_mvm_mac80211_idx_to_hwrate(awdlRateIndex));
+        }
         tx->rts_retry_limit = IWM_RTS_DFAULT_RETRY_LIMIT;
         tx->data_retry_limit = type == IEEE80211_FC0_TYPE_DATA ? 10 : IWM_MGMT_DFAULT_RETRY_LIMIT;
         if (rocLifetime) {
@@ -1892,6 +1906,12 @@ iwm_tx(struct iwm_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac,
     flags = 0;
     if (!IEEE80211_IS_MULTICAST(wh->i_addr1))
         flags |= IWM_TX_CMD_FLG_ACK;
+
+    // M2c: the peer has a block ack agreement with us, so allow this frame to
+    // start an A-MPDU. Without the hint the firmware keeps sending single
+    // MPDUs even on an aggregation queue.
+    if (awdlAmpdu && hasqos)
+        flags |= IWM_TX_CMD_FLG_AGG_START;
     
     if (!awdl && type == IEEE80211_FC0_TYPE_DATA &&
         !IEEE80211_IS_MULTICAST(wh->i_addr1) &&
@@ -2157,8 +2177,13 @@ iwm_awdl_tx_setup(struct iwm_softc *sc, uint32_t macIdAndColor)
         awdlTx.queueResult = EBUSY;
         return EBUSY;
     }
+    // An aggregation queue has to be created as one: TID 0 with aggregate set.
+    // With IWM_MAX_TID_COUNT and agg 0 the firmware has no TID to build an
+    // A-MPDU from, which is why QoS frames alone changed nothing.
+    const int queueTid = awdlBaEnabled ? 0 : IWM_MAX_TID_COUNT;
+    const int queueAgg = awdlBaEnabled ? 1 : 0;
     const int queueErr = iwm_enable_txq(sc, IWM_MONITOR_STA_ID, kIwmAwdlTxQueue,
-                                       IWM_TX_FIFO_BE, 0, IWM_MAX_TID_COUNT, 0);
+                                       IWM_TX_FIFO_BE, 0, queueTid, queueAgg);
     if (epoch == awdlEpoch && generation == sc->sc_generation && !dmaDetaching)
         iwm_nic_unlock(sc);
     if (!live())
@@ -2167,6 +2192,7 @@ iwm_awdl_tx_setup(struct iwm_softc *sc, uint32_t macIdAndColor)
     if (queueErr)
         return queueErr;
 
+    awdlMacIdColor = macIdAndColor;
     struct iwm_add_sta_cmd cmd{};
     cmd.sta_id = IWM_MONITOR_STA_ID;
     cmd.mac_id_n_color = htole32(macIdAndColor);
@@ -2250,6 +2276,100 @@ iwm_awdl_tx_reset()
     awdlTx.lastData = 0;
 }
 
+// M2c probe: ask the peer for a Block Ack session on TID 0. Nothing changes in
+// the data path yet; this only proves whether the peer agrees, which decides
+// the shape of the aggregation work that follows.
+// The firmware only aggregates on a TID it was told to transmit on, and the
+// queue setup disables every TID. Once the peer agrees, re-issue ADD_STA with
+// TID 0 enabled; the queue, station id and rates stay exactly as they were.
+int ItlIwm::
+iwm_awdl_ba_apply(struct iwm_softc *sc)
+{
+    if (awdlBaStaApplied)
+        return 0;
+    struct iwm_add_sta_cmd cmd{};
+    // A modify, not an add: the station and its queue already exist, and an add
+    // for a live station is what faulted the firmware earlier.
+    cmd.sta_id = IWM_MONITOR_STA_ID;
+    cmd.add_modify = IWM_STA_MODE_MODIFY;
+    cmd.modify_mask = IWM_STA_MODIFY_QUEUES | IWM_STA_MODIFY_TID_DISABLE_TX;
+    cmd.mac_id_n_color = htole32(awdlMacIdColor);
+    cmd.tfd_queue_msk = htole32(1U << kIwmAwdlTxQueue);
+    cmd.tid_disable_tx = htole16(0x0000);
+    cmd.station_flags = htole32(IWM_STA_FLG_FAT_EN_20MHZ | IWM_STA_FLG_MIMO_EN_SISO);
+    cmd.station_flags_msk = htole32(IWM_STA_FLG_FAT_EN_MSK | IWM_STA_FLG_MIMO_EN_MSK);
+    const bool haveStaType = isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_STA_TYPE);
+    if (haveStaType)
+        cmd.station_type = IWM_STA_GENERAL_PURPOSE;
+    uint32_t status = IWM_ADD_STA_SUCCESS;
+    const int err = iwm_send_cmd_pdu_status(sc, IWM_ADD_STA,
+        haveStaType ? sizeof(cmd) : sizeof(struct iwm_add_sta_cmd_v7), &cmd, &status);
+    awdlBaStaResult = err ? uint32_t(err) : status;
+    if (!err && (status & IWM_ADD_STA_STATUS_MASK) == IWM_ADD_STA_SUCCESS)
+        awdlBaStaApplied = true;
+    return err;
+}
+
+int ItlIwm::
+iwm_awdl_ba_request(struct iwm_softc *sc)
+{
+    if (!awdlBaEnabled)
+        return 0;
+    ++awdlBaCalls;
+    awdlBaBlock = 1;
+    // A single attempt can land in the peer's doze window, so retry a bounded
+    // number of times instead of giving up after the first submit.
+    if (awdlBaAccepted || awdlBaAttempts >= 10)
+        return 0;
+    const uint64_t baNowUS = iwmAwdlTxUptimeUS();
+    if (awdlBaNextTryUS > baNowUS)
+        return 0;
+    awdlBaBlock = 2;
+    if (!awdlTx.ready || awdlTx.halted || dmaDetaching)
+        return 0;
+    awdlBaBlock = 3;
+    if (awdlTx.generation != sc->sc_generation)
+        return 0;
+    awdlBaBlock = 4;
+    if (!awdlAwSyncAddr[0] || !awdlAwSyncSched.known())
+        return 0;
+    // Send inside the peer's awake window; outside it the request is simply not
+    // ACKed, which is what the first probe burned all its attempts on.
+    awdlBaBlock = 5;
+    uint64_t baHoldUS = 0;
+    if (iwm_aw_sync_wait(baNowUS, &baHoldUS))
+        return 0;
+    awdlBaBlock = 0;
+    awdlBaNextTryUS = baNowUS + 1000000;
+    ++awdlBaToken;
+    uint8_t frame[64] = {};
+    // addr3 is the AWDL wildcard BSSID, not the peer's own address: the peer
+    // ACKs on addr1 either way, but only a matching BSSID makes it act on the
+    // frame. Our own sync frames use this same constant.
+    const size_t length = ItlAWDL::buildAddbaRequest(frame, sizeof(frame), awdlAwSyncAddr,
+        sc->sc_awdl_addr, ItlAWDL::kIwmRxAwdlBssid, awdlBaToken, 0, 64, 0, 0, true);
+    if (!length) {
+        ++awdlBaErrors;
+        return EINVAL;
+    }
+    mbuf_t packet = nullptr;
+    unsigned maxChunks = 1;
+    // MBUF_WAITOK cannot be used from the command gate.
+    if (mbuf_allocpacket(MBUF_DONTWAIT, length, &maxChunks, &packet) || !packet) {
+        ++awdlBaErrors;
+        return ENOMEM;
+    }
+    mbuf_copyback(packet, 0, length, frame, MBUF_WAITOK);
+    mbuf_pkthdr_setlen(packet, length);
+    const int err = iwm_awdl_tx_submit(sc, packet, sc->sc_awdl_addr);
+    awdlBaLastErr = err;
+    if (!err) {
+        awdlBaTried = true;
+        ++awdlBaAttempts;
+    }
+    return err;
+}
+
 int ItlIwm::
 iwm_awdl_tx_submit(struct iwm_softc *sc, mbuf_t packet, const uint8_t *address)
 {
@@ -2261,12 +2381,26 @@ iwm_awdl_tx_submit(struct iwm_softc *sc, mbuf_t packet, const uint8_t *address)
         mbuf_freem(packet);
         return ENOBUFS;
     }
-    const auto kind = ItlAWDL::classifyIwmTx(static_cast<const uint8_t *>(mbuf_data(packet)),
-                                           mbuf_len(packet), address);
+    auto *frameBytes = static_cast<uint8_t *>(mbuf_data(packet));
+    const auto kind = ItlAWDL::classifyIwmTx(frameBytes, mbuf_len(packet), address);
+    if (awdlBaEnabled && awdlBaAccepted && kind == ItlAWDL::IwmTxFrame::UnicastData &&
+        !mbuf_next(packet) && mbuf_len(packet) + 2 <= MCLBYTES) {
+        // A-MPDU requires QoS data. The two QoS bytes go right after the three
+        // addresses, so the payload keeps its offset relative to the end.
+        const size_t qlen = mbuf_len(packet);
+        memmove(frameBytes + 26, frameBytes + 24, qlen - 24);
+        frameBytes[0] = 0x88;
+        frameBytes[24] = 0x00;
+        frameBytes[25] = 0x00;
+        mbuf_setlen(packet, qlen + 2);
+        mbuf_pkthdr_setlen(packet, qlen + 2);
+    }
     const uint8_t preferred = IEEE80211_IS_CHAN_2GHZ(bss->ni_chan) && !iwm_coex_is_shared_ant_avail(sc)
         ? sc->non_shared_ant : 0;
     const uint8_t antenna = ItlAWDL::iwmTxAntenna(iwm_fw_valid_tx_ant(sc), preferred);
-    const unsigned rate = ItlAWDL::iwmTxLegacyMbps(kind);
+    unsigned rate = ItlAWDL::iwmTxLegacyMbps(kind);
+    if (awdlRate54 && kind == ItlAWDL::IwmTxFrame::UnicastData)
+        rate = 54;
     if (!rate || !antenna) {
         mbuf_freem(packet);
         return EINVAL;
@@ -2274,10 +2408,16 @@ iwm_awdl_tx_submit(struct iwm_softc *sc, mbuf_t packet, const uint8_t *address)
 
     // Legacy OFDM is single stream. Do not ask the AP's firmware link table
     // to supply an AWDL peer's rate or change the native sequence number.
-    const int rateIndex = rate == 24 ? IWL_RATE_24M_INDEX : IWL_RATE_6M_INDEX;
+    const int rateIndex = rate == 54 ? IWL_RATE_54M_INDEX :
+        rate == 24 ? IWL_RATE_24M_INDEX : IWL_RATE_6M_INDEX;
     auto *node = ieee80211_ref_node(bss);
     const bool empty = ring.queued == 0;
-    const int err = iwm_tx(sc, packet, node, EDCA_AC_BE, rateIndex, antenna);
+    // HT only applies to bulk data; action frames stay at 6 Mbps so the peer's
+    // window arithmetic keeps seeing them at a predictable duration.
+    const bool ht = awdlHtEnabled && kind == ItlAWDL::IwmTxFrame::UnicastData;
+    const bool ampdu = awdlBaEnabled && awdlBaAccepted &&
+        kind == ItlAWDL::IwmTxFrame::UnicastData;
+    const int err = iwm_tx(sc, packet, node, EDCA_AC_BE, rateIndex, antenna, 0, ampdu, ht);
     if (err) {
         ieee80211_release_node(&sc->sc_ic, node);
         return err;
@@ -2325,6 +2465,8 @@ iwm_awdl_tx_complete(struct iwm_softc *sc, struct iwm_tx_resp *response, uint8_t
         iwm_txd_done(sc, &entry);
     }
     awdlTx.lastProgress = ring.queued ? iwmAwdlTxUptimeUS() : 0;
+    awdlLastCompleteUS = iwmAwdlTxUptimeUS();
+    awdlLastCompleteUS = iwmAwdlTxUptimeUS();
 }
 
 void ItlIwm::
@@ -2490,7 +2632,13 @@ iwm_awdl_tx_tick(struct iwm_softc *sc, uint8_t channel, const uint8_t *address)
         }
     }
 
-    for (unsigned sent = 0; sent < 4 && ring.queued < kIwmAwdlTxWindow; ++sent) {
+    // M1: data only, and only when the peer's window is actually known. Sync
+    // frames keep their own cadence so our timing advertisement is unaffected.
+    uint64_t holdUS = 0;
+    if (iwm_aw_sync_wait(now, &holdUS))
+        return 0;
+
+    for (unsigned sent = 0; sent < 8 && ring.queued < kIwmAwdlTxWindow; ++sent) {
         mbuf_t packet = nullptr;
         const auto built = itlAWDLBuildTransmit(getController(), &packet);
         if (built != kIOReturnSuccess || !packet) {
@@ -2500,6 +2648,11 @@ iwm_awdl_tx_tick(struct iwm_softc *sc, uint8_t channel, const uint8_t *address)
         }
         if (iwm_awdl_tx_submit(sc, packet, address))
             ++awdlTx.submitErrors;
+        else if (awdlAwSyncEnabled) {
+            ++awdlAwSyncSent;
+            if (!awdlAwSyncSched.known())
+                ++awdlAwSyncUnknown;
+        }
     }
     (void)itlAWDLServiceTransmit(getController());
     return 0;
@@ -2511,6 +2664,34 @@ iwm_awdl_tx_publish()
     auto *root = getController();
     if (!root)
         return;
+    // Stall triage: queued frames mean the peer or firmware stopped completing;
+    // an old last-progress with an empty queue means nothing was handed to us.
+    root->setProperty("ITLAWDLIwmTxQueued", com.txq[kIwmAwdlTxQueue].queued, 32);
+    root->setProperty("ITLAWDLIwmTxSubmitErrors", awdlTx.submitErrors, 32);
+    root->setProperty("ITLAWDLIwmTxNoStatus", awdlTx.noStatus, 32);
+    const uint64_t txNowUS = iwmAwdlTxUptimeUS();
+    root->setProperty("ITLAWDLIwmTxAgeMS", awdlTx.lastProgress ?
+        uint32_t((txNowUS - awdlTx.lastProgress) / 1000) : 0xffffffff, 32);
+    root->setProperty("ITLAWDLIwmTxDataAgeMS", awdlTx.lastData ?
+        uint32_t((txNowUS - awdlTx.lastData) / 1000) : 0xffffffff, 32);
+    root->setProperty("ITLAWDLIwmBaEnabled", awdlBaEnabled);
+    root->setProperty("ITLAWDLIwmBaTried", awdlBaTried);
+    root->setProperty("ITLAWDLIwmBaAccepted", awdlBaAccepted);
+    root->setProperty("ITLAWDLIwmBaAnswers", awdlBaAnswers, 32);
+    root->setProperty("ITLAWDLIwmBaStatus", awdlBaStatus, 32);
+    root->setProperty("ITLAWDLIwmBaErrors", awdlBaErrors, 32);
+    root->setProperty("ITLAWDLIwmBaBlock", awdlBaBlock, 32);
+    root->setProperty("ITLAWDLIwmBaCalls", awdlBaCalls, 32);
+    root->setProperty("ITLAWDLIwmBaAttempts", awdlBaAttempts, 32);
+    root->setProperty("ITLAWDLIwmBaSeen", awdlBaSeen, 32);
+    root->setProperty("ITLAWDLIwmBaStaApplied", awdlBaStaApplied);
+    root->setProperty("ITLAWDLIwmBaStaResult", awdlBaStaResult, 32);
+    char baHex[3 * sizeof(awdlBaSample) + 1] = {};
+    for (unsigned i = 0; i < awdlBaSampleLen && i < sizeof(awdlBaSample); ++i)
+        snprintf(baHex + i * 3, 4, "%02x ", awdlBaSample[i]);
+    root->setProperty("ITLAWDLIwmBaSample", baHex);
+    root->setProperty("ITLAWDLIwmBaLastErr", awdlBaLastErr, 32);
+    root->setProperty("ITLAWDLIwmBaPeer0", uint32_t(awdlAwSyncAddr[0]), 32);
     root->setProperty("ITLAWDLCoexTxReady", awdlTx.ready);
     root->setProperty("ITLAWDLCoexTxHalted", awdlTx.halted);
     root->setProperty("ITLAWDLCoexQueueResult", awdlTx.queueResult, 32);
