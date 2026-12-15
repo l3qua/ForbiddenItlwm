@@ -167,9 +167,11 @@ attach(IOPCIDevice *device)
                 PE_parse_boot_argn("-itlawdliwmht", &argument, sizeof(argument));
             awdlAwSyncEnabled = awdlEnabled &&
                 PE_parse_boot_argn("-itlawdliwmawsync", &argument, sizeof(argument));
-            /* M5 停顿自愈：默认开，-itlawdliwmnostallrec 关闭。 */
+            /* Stall recovery: off by default. l3qua confirmed on the AC 9461 that it breaks
+             * AirDrop and that removing it restores transfers, so it is now opt-in via
+             * -itlawdliwmstallrec instead of opt-out. */
             awdlStallRecoverEnabled =
-                !PE_parse_boot_argn("-itlawdliwmnostallrec", &argument, sizeof(argument));
+                PE_parse_boot_argn("-itlawdliwmstallrec", &argument, sizeof(argument));
             /* TXOP 突发：-itlwtxop=<微秒> 给 EDCA 填 txop，-itlawdliwmvo 把数据放 VO。
              * PE_parse_boot_argn 对 -itlawdliwm* 这串名字会做前缀吞并，实测
              * 用 -itlawdliwmtxop / -itlawdliwmxtxop 都只能拿回布尔 1；改成

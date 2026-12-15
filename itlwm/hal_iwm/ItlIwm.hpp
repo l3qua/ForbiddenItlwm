@@ -611,10 +611,10 @@ private:
         uint8_t lastTryCount = 0;
     } awdlRocTx;
     unsigned awdlEpoch, awdlAdds, awdlRemoves, awdlFaults, awdlRecovers = 0;
-    // M5 stall recovery rebuilds the context when completions go quiet. l3qua
-    // reports it breaks AirDrop on the AC 9461 and that disabling it restores
-    // transfers, so it is now opt-out via -itlawdliwmnostallrec.
-    bool awdlStallRecoverEnabled = true;
+    // Stall recovery rebuilds the context when completions go quiet. l3qua reports
+    // that it breaks AirDrop on the AC 9461 and that disabling it restores transfers,
+    // so it is off by default and enabled only by -itlawdliwmstallrec.
+    bool awdlStallRecoverEnabled = false;
     // TXOP bursting: with edca_txop = 0 every MPDU pays a fresh backoff/SIFS
     // round, which is why one 1500 B frame costs ~813 us at 54 Mbps. A non-zero
     // TXOP lets the firmware keep the medium across several frames.
