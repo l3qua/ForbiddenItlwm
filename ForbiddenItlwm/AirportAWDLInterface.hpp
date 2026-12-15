@@ -155,10 +155,10 @@ public:
     IOReturn setAWDL_OOB_SEC_PAYLOAD_REQUEST(apple80211_awdl_af_sec_payload_request*) ITL_PROTOCOL_OVERRIDE { return unsupported("setAWDL_OOB_SEC_PAYLOAD_REQUEST"); }
     IOReturn setLLW_PARAMS(apple80211_llw_params*) ITL_PROTOCOL_OVERRIDE;
     IOReturn setTX_RATE(apple80211_tx_rate*) ITL_PROTOCOL_OVERRIDE { return unsupported("setTX_RATE"); }
-    IOReturn setP2P_COEX_PROTECTION(apple80211_p2p_coex_protection*) ITL_PROTOCOL_OVERRIDE { return unsupported("setP2P_COEX_PROTECTION"); }
-    IOReturn setPSF_DWELL(apple80211_awdl_psf_dwell_params*) ITL_PROTOCOL_OVERRIDE { return unsupported("setPSF_DWELL"); }
+    IOReturn setP2P_COEX_PROTECTION(apple80211_p2p_coex_protection*) ITL_PROTOCOL_OVERRIDE;
+    IOReturn setPSF_DWELL(apple80211_awdl_psf_dwell_params*) ITL_PROTOCOL_OVERRIDE;
 #if __IO80211_TARGET != __MAC_14_4   // Sonoma's AWDL protocol has no setAWDL_CONFIG (62 methods, not 63)
-    IOReturn setAWDL_CONFIG(apple80211_awdl_config_request*) ITL_PROTOCOL_OVERRIDE { return unsupported("setAWDL_CONFIG"); }
+    IOReturn setAWDL_CONFIG(apple80211_awdl_config_request*) ITL_PROTOCOL_OVERRIDE;
 #endif
     IOReturn setAWDL_RTG_PEER_STATS_CONFIG(apple80211_rtg_peer_stats_cfg*) ITL_PROTOCOL_OVERRIDE { return unsupported("setAWDL_RTG_PEER_STATS_CONFIG"); }
 private:
@@ -238,6 +238,12 @@ private:
     bool dataTransmitEnabled = false;
     ItlAWDLNativeState nativeState;
     unsigned oobRequests = 0;
+    // Diagnostic acknowledgements, all off unless -itlawdliwmcoexprobe is set. The request layouts
+    // are not known, so nothing is read from the caller's buffer and nothing reaches the radio; the
+    // calls are only counted and published, to tell whether refusing them was what kept the AW from
+    // starting (ItlwmAWDLPsfDwellCalls / ItlwmAWDLP2PCoexCalls / ItlwmAWDLAwdlConfigCalls).
+    unsigned psfDwellCalls = 0;
+    unsigned p2pCoexCalls = 0, awdlConfigCalls = 0;
 #if __IO80211_TARGET != __MAC_14_4   // setMacAddress isn't a virtual on Sonoma
     unsigned addressSetCalls = 0;
 #endif

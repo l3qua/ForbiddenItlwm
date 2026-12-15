@@ -188,6 +188,8 @@ attach(IOPCIDevice *device)
                 awdlTxopUS = 3008;
             /* GO 隔离探针：在 LISTENER 上下文上只换 mac_type。 */
             apGoProbe2 = PE_parse_boot_argn("-itlawdlapgo2", &argument, sizeof(argument));
+            /* GO 决定性实验：GO 保持 + beacon 模板。 */
+            apGoProbe3 = PE_parse_boot_argn("-itlawdlapgo3", &argument, sizeof(argument));
             awdlAwSyncSched = {};
             // Entry 0 = extended AW 0, as the wire format defines and as iwx's
             // iface161 policy assumes until 300 frames calibrate it. A refutation
@@ -1097,8 +1099,118 @@ int ItlIwm::iwm_awdl_mac(uint32_t action)
             }
             cmd.mac_type = htole32(IWM_FW_MAC_TYPE_LISTENER);
         }
+        // v9 决定性实验：GO 保持 + 下发最小 beacon 模板（-itlawdlapgo3）
+        if (apGoProbe3 && !apGo3Done) {
+            apGo3BcnVer = iwm_lookup_cmd_ver(&com, IWM_LEGACY_GROUP, IWM_BEACON_TEMPLATE_CMD);
+            apGo3TxVer = iwm_lookup_cmd_ver(&com, IWM_LEGACY_GROUP, IWM_TX_CMD);
+            if (apGo3BcnVer != IWM_FW_CMD_VER_UNKNOWN && apGo3BcnVer < 10) {
+                // 固件自报 v6/v7 老布局：本探针只带 v10 布局，宁可不发也不塞错结构。
+                apGo3BeaconErr = 1;
+            } else {
+                const uint32_t bi = 100;
+                auto &go = cmd.go;
+                go.ap.beacon_time = htole32(iwm_read_prph(&com, IWM_DEVICE_SYSTEM_TIME_REG));
+                go.ap.beacon_tsf = 0;
+                go.ap.bi = htole32(bi);
+                go.ap.bi_reciprocal = htole32(iwm_reciprocal(bi));
+                go.ap.dtim_interval = htole32(bi * 2);
+                go.ap.dtim_reciprocal = htole32(iwm_reciprocal(bi * 2));
+                go.ap.mcast_qid = 0;               /* VER2 起已废弃 */
+                go.ap.beacon_template = htole32(listenerMac & IWM_FW_CTXT_ID_MSK);
+                go.ctwin = 0;
+                go.opp_ps_enabled = 0;
+                /* AP 模式组播 FIFO 借用 VO 的 EDCA 参数，与 iwlwifi 一致。 */
+                cmd.ac[IWM_AC_VO].fifos_mask |= (uint8_t)(1U << IWM_TX_FIFO_MCAST);
+                cmd.filter_flags = htole32(IWM_MAC_FILTER_IN_CONTROL_AND_MGMT |
+                    IWM_MAC_FILTER_IN_PROBE_REQUEST | IWM_MAC_FILTER_IN_BEACON |
+                    IWM_MAC_FILTER_ACCEPT_GRP);
+                cmd.mac_type = htole32(IWM_FW_MAC_TYPE_GO);
+                const uint64_t epoch = dmaEpoch;
+                const int generation = com.sc_generation;
+                apGo3Err = iwm_send_cmd_pdu(&com, IWM_MAC_CONTEXT_CMD, 0, sizeof(cmd), &cmd);
+                apGo3Reset = (dmaEpoch != epoch || generation != com.sc_generation) ? 1 : 0;
+                if (!apGo3Err && !apGo3Reset)
+                    apGo3BeaconErr = iwm_awdl_go_beacon(listenerMac & IWM_FW_CTXT_ID_MSK);
+                else
+                    apGo3BeaconErr = 2;        /* 上下文没立起来，beacon 未尝试 */
+            }
+            apGo3Done = true;
+            if (auto *c = getController()) {
+                c->setProperty("ITLAWDLAPGo3GoErr", (uint32_t)apGo3Err, 32);
+                c->setProperty("ITLAWDLAPGo3Reset", (uint32_t)apGo3Reset, 32);
+                c->setProperty("ITLAWDLAPGo3BcnErr", (uint32_t)apGo3BeaconErr, 32);
+                c->setProperty("ITLAWDLAPGo3BcnVer", (uint32_t)apGo3BcnVer, 32);
+                c->setProperty("ITLAWDLAPGo3TxVer", (uint32_t)apGo3TxVer, 32);
+                c->setProperty("ITLAWDLAPGo3Done", (uint32_t)1, 32);
+            }
+            // 与 v8 的关键差异：不 REMOVE、不退回 LISTENER，让 GO 留在固件里，
+            // 随后 iwm_awdl_binding() 绑定的就是这个 GO 上下文。
+            return apGo3Err;
+        }
     }
     return iwm_send_cmd_pdu(&com, IWM_MAC_CONTEXT_CMD, 0, sizeof(cmd), &cmd);
+}
+
+int ItlIwm::iwm_awdl_go_beacon(uint32_t macCtx)
+{
+    // 5 GHz ch149 的最小开放 ESS beacon：header + fixed + SSID/rates/DS/TIM。
+    static const char ssid[] = "iwm-go-test";
+    static const uint8_t rates[] = {0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c};
+    uint8_t frame[192] = {};
+    size_t n = 0;
+
+    frame[n++] = 0x80;                          /* beacon */
+    frame[n++] = 0x00;
+    frame[n++] = 0x00;                          /* duration */
+    frame[n++] = 0x00;
+    for (int i = 0; i < IEEE80211_ADDR_LEN; i++)
+        frame[n++] = 0xff;                      /* DA = broadcast */
+    memcpy(&frame[n], com.sc_awdl_addr, IEEE80211_ADDR_LEN); n += IEEE80211_ADDR_LEN;
+    memcpy(&frame[n], com.sc_awdl_addr, IEEE80211_ADDR_LEN); n += IEEE80211_ADDR_LEN;  /* SA = BSSID */
+    frame[n++] = 0x00;                          /* seq ctl */
+    frame[n++] = 0x00;
+    for (int i = 0; i < 8; i++)                 /* timestamp：由固件按 TSF 填写 */
+        frame[n++] = 0x00;
+    frame[n++] = 100;                           /* beacon interval = 100 TU */
+    frame[n++] = 0x00;
+    frame[n++] = 0x01;                          /* capability: ESS */
+    frame[n++] = 0x04;                          /*            + short slot */
+    frame[n++] = 0;                             /* SSID IE */
+    frame[n++] = (uint8_t)(sizeof(ssid) - 1);
+    memcpy(&frame[n], ssid, sizeof(ssid) - 1); n += sizeof(ssid) - 1;
+    frame[n++] = 1;                             /* supported rates */
+    frame[n++] = (uint8_t)sizeof(rates);
+    memcpy(&frame[n], rates, sizeof(rates)); n += sizeof(rates);
+    frame[n++] = 3;                             /* DS parameter: ch149 */
+    frame[n++] = 1;
+    frame[n++] = 149;
+    const size_t timIdx = n;
+    frame[n++] = 5;                             /* TIM IE */
+    frame[n++] = 4;
+    frame[n++] = 0;                             /* dtim count */
+    frame[n++] = 2;                             /* dtim period */
+    frame[n++] = 0;                             /* bitmap ctl */
+    frame[n++] = 0;                             /* partial virtual bitmap */
+
+    struct iwm_mac_beacon_cmd_v10 beacon = {};
+    beacon.byte_cnt = htole16((uint16_t)n);
+    beacon.flags = htole16(13);                 /* IWL_RATE_6M_PLCP */
+    beacon.link_id = htole32(macCtx);
+    beacon.tim_idx = htole32((uint32_t)timIdx);
+    beacon.tim_size = htole32(4);
+
+    struct iwm_host_cmd request = {};
+    request.id = IWM_BEACON_TEMPLATE_CMD;
+    request.len[0] = sizeof(beacon);
+    request.data[0] = &beacon;
+    request.len[1] = (uint16_t)n;
+    request.data[1] = frame;
+    const int error = iwm_send_cmd(&com, &request);
+    // 固件对这个命令也会回一帧；没有 WANT_RESP 时由 iwm_cmd_done 丢弃。
+    // 跑到这里 error 非 0 只有 DMA/超时两类，超时需要和真失败分开记。
+    if (error == EWOULDBLOCK)
+        return 1000;
+    return error;
 }
 
 int ItlIwm::iwm_awdl_binding(bool add)

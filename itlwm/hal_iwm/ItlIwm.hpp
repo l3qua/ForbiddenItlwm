@@ -521,6 +521,7 @@ private:
     int iwm_awdl_leave();
     int iwm_awdl_remove();
     int iwm_awdl_mac(uint32_t action);
+    int iwm_awdl_go_beacon(uint32_t macCtx);
     int iwm_awdl_binding(bool add);
     void iwm_awdl_reset();
     void iwm_awdl_fault(int error, bool firmwareInterrupt = false, const char *reason = nullptr);
@@ -623,6 +624,10 @@ private:
     // 隔离实验：在已验证成功的 AWDL LISTENER 上下文上，仅把 mac_type 换成 GO。
     bool apGoProbe2 = false, apGo2Done = false;
     int apGo2Err = 0, apGo2Reset = 0;
+    // 决定实验 v9：GO 保持不撤 + 下发 beacon 模板，看 iPad 能否搜到 SSID。
+    bool apGoProbe3 = false, apGo3Done = false;
+    int apGo3Err = 0, apGo3Reset = 0, apGo3BeaconErr = 0;
+    int apGo3BcnVer = -1, apGo3TxVer = -1;
     uint64_t awdlLastCompleteUS = 0;
     unsigned awdlCandidateChannel;
     uint8_t awdlCandidateAddr[IEEE80211_ADDR_LEN];
