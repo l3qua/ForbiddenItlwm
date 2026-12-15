@@ -957,6 +957,62 @@ IOReturn ItlAWDLInterface::setAWDL_SYNC_STATE(apple80211_awdl_sync_state *data)
     return result;
 }
 
+// Diagnostic acknowledgements. Off by default; -itlawdliwmcoexprobe turns all three on together
+// because none of them changes what reaches the radio, so there is nothing to tune separately.
+// setPSF_DWELL, setP2P_COEX_PROTECTION and setAWDL_CONFIG used to be refused outright
+// (kIOReturnUnsupported), and IO80211 never reports an "AW start event" on this driver, so the
+// refusals were one candidate explanation. Their record layouts are not known, so nothing is read
+// from the caller's buffer and nothing is applied to the radio: each request is only counted and
+// published (ItlwmAWDLPsfDwellCalls / ItlwmAWDLP2PCoexCalls / ItlwmAWDLAwdlConfigCalls), and the
+// effect is judged from the log ("Got AW start event") and from whether awdl0 carries the transfer.
+// Measured on the 9560 with the switch on: setP2P_COEX_PROTECTION arrives exactly once per boot,
+// setPSF_DWELL never arrives at all, and the AW start event still does not appear — so neither
+// refusal is what withholds the grant.
+static bool itlAWDLDiagAccept()
+{
+    static int cached = -1;
+    if (cached < 0) {
+        int dummy = 0;
+        cached = PE_parse_boot_argn("-itlawdliwmcoexprobe", &dummy, sizeof(dummy)) ? 1 : 0;
+    }
+    return cached == 1;
+}
+
+IOReturn ItlAWDLInterface::setPSF_DWELL(apple80211_awdl_psf_dwell_params *data)
+{
+    if (!data)
+        return kIOReturnBadArgument;
+    if (!itlAWDLDiagAccept())
+        return unsupported("setPSF_DWELL");
+    ++psfDwellCalls;
+    setProperty("ItlwmAWDLPsfDwellCalls", psfDwellCalls, 32);
+    return kIOReturnSuccess;
+}
+
+IOReturn ItlAWDLInterface::setP2P_COEX_PROTECTION(apple80211_p2p_coex_protection *data)
+{
+    if (!data)
+        return kIOReturnBadArgument;
+    if (!itlAWDLDiagAccept())
+        return unsupported("setP2P_COEX_PROTECTION");
+    ++p2pCoexCalls;
+    setProperty("ItlwmAWDLP2PCoexCalls", p2pCoexCalls, 32);
+    return kIOReturnSuccess;
+}
+
+#if __IO80211_TARGET != __MAC_14_4   // Sonoma's AWDL protocol has no setAWDL_CONFIG
+IOReturn ItlAWDLInterface::setAWDL_CONFIG(apple80211_awdl_config_request *data)
+{
+    if (!data)
+        return kIOReturnBadArgument;
+    if (!itlAWDLDiagAccept())
+        return unsupported("setAWDL_CONFIG");
+    ++awdlConfigCalls;
+    setProperty("ItlwmAWDLAwdlConfigCalls", awdlConfigCalls, 32);
+    return kIOReturnSuccess;
+}
+#endif
+
 // macOS works out this Mac's AWDL schedule with Apple's own rules and hands it down here. The listener picks
 // its channel from what it hears instead (#17, #35, #68), so these are published to compare the two:
 // ItlwmAWDLReqSeqHeader (length, encoding, step and duplicate counts, fill channel), ItlwmAWDLReqSeqChannels
