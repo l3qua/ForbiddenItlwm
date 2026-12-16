@@ -137,8 +137,17 @@ extern IOReturn itlAWDLBuildTransmit(IOEthernetController *, mbuf_t *);
 extern bool itlAWDLServiceTransmit(IOEthernetController *);
 
 namespace {
-constexpr int kIwmAwdlTxQueue = IWM_DQA_INJECT_MONITOR_QUEUE;
-constexpr int kIwmAwdlTxWindow = 64;
+// D11: the firmware never builds A-MPDUs on the monitor injection queue (2).
+// Aggregation queues are the DQA data queues 10..25 (FIRST_AGG + TID); use
+// TID 7 / queue 17 so the AP link's own BA sessions (TID 0/1/5/6 -> queues
+// 10/11/15/16) can never collide with the AWDL session.
+constexpr int kAwdlBaTid = 7;
+constexpr int kIwmAwdlTxQueue = IWM_FIRST_AGG_TX_QUEUE + kAwdlBaTid;
+// D8: 64 was starving A-MPDU formation - the firmware sends each frame as soon
+// as it arrives, so 8 frames/2 ms never left more than one or two MPDUs queued
+// for one aggregate. 192 keeps a real backlog in the ring (ring is 256) so the
+// firmware can pack 8-16 MPDUs per A-MPDU instead of per-frame SIFS+ACK overhead.
+constexpr int kIwmAwdlTxWindow = 192;
 constexpr uint64_t kIwmAwdlTxTimeoutUS = 2000000;
 
 uint64_t iwmAwdlTxUptimeUS()
@@ -1243,6 +1252,15 @@ iwm_rx_tx_ba_notif(struct iwm_softc *sc, struct iwm_rx_packet *pkt, struct iwm_r
     if (iwm_rx_packet_payload_len(pkt) < sizeof(*ba_notif))
         return;
     
+    // D11: the AWDL aggregate queue belongs to the monitor station; its BA
+    // notifications reclaim the AWDL ring and must not reach the AP station's
+    // TID state below.
+    if (awdlBaEnabled && ba_notif->sta_id == IWM_MONITOR_STA_ID &&
+        le16toh(ba_notif->scd_flow) == kIwmAwdlTxQueue) {
+        iwm_awdl_ba_notif(sc, ba_notif);
+        return;
+    }
+    
     if (ba_notif->sta_id != IWM_STATION_ID ||
         !IEEE80211_ADDR_EQ(in->in_macaddr, ba_notif->sta_addr))
         return;
@@ -1561,8 +1579,18 @@ iwm_rx_tx_cmd(struct iwm_softc *sc, struct iwm_rx_packet *pkt,
     }
     // This queue never updates the AP's watchdog or rate-control state.
     if (qid == kIwmAwdlTxQueue && awdlTx.generation == sc->sc_generation) {
-        if (tx_resp->frame_count == 1)
+        if (tx_resp->frame_count == 1) {
             iwm_awdl_tx_complete(sc, tx_resp, cmd_hdr->idx);
+        } else {
+            // D11: one aggregate tx response covers a whole A-MPDU (iwlwifi
+            // only records rate info here too). The ring tail moves when the
+            // matching BA notification reports the SCD's new SSN; see
+            // iwm_awdl_ba_notif().
+            ++awdlTx.aggRuns;
+            awdlTx.aggFrames += tx_resp->frame_count;
+            if (tx_resp->frame_count > awdlTx.aggMax)
+                awdlTx.aggMax = tx_resp->frame_count;
+        }
         return;
     }
 #endif
@@ -1780,7 +1808,7 @@ iwm_tx(struct iwm_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac,
     if (rocLifetime)
         qid = IWM_DQA_AUX_QUEUE;
     else if (awdl)
-        qid = IWM_DQA_INJECT_MONITOR_QUEUE;
+        qid = kIwmAwdlTxQueue;
     else if (isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_DQA_SUPPORT))
         qid = IWM_DQA_MIN_MGMT_QUEUE + ac;
     else
@@ -2173,14 +2201,22 @@ iwm_awdl_tx_setup(struct iwm_softc *sc, uint32_t macIdAndColor)
         return EBUSY;
 
     awdlTx.staResult = 0;
+    // D11: the AP link may already own this aggregate queue for its own TID 7.
+    // iwm_enable_txq() would silently return 0 without reconfiguring it, so
+    // refuse instead of hijacking a live station queue.
+    if (sc->agg_queue_mask & (1 << kIwmAwdlTxQueue)) {
+        awdlTx.queueResult = EBUSY;
+        ++awdlTx.queueConflict;
+        return EBUSY;
+    }
     if (!iwm_nic_lock(sc)) {
         awdlTx.queueResult = EBUSY;
         return EBUSY;
     }
-    // An aggregation queue has to be created as one: TID 0 with aggregate set.
+    // An aggregation queue has to be created as one: TID 7 with aggregate set.
     // With IWM_MAX_TID_COUNT and agg 0 the firmware has no TID to build an
-    // A-MPDU from, which is why QoS frames alone changed nothing.
-    const int queueTid = awdlBaEnabled ? 0 : IWM_MAX_TID_COUNT;
+    // A-MPDU from; on the monitor queue (2) it never aggregates at all.
+    const int queueTid = awdlBaEnabled ? kAwdlBaTid : IWM_MAX_TID_COUNT;
     const int queueAgg = awdlBaEnabled ? 1 : 0;
     const int queueErr = iwm_enable_txq(sc, IWM_MONITOR_STA_ID, kIwmAwdlTxQueue,
                                        IWM_TX_FIFO_BE, 0, queueTid, queueAgg);
@@ -2245,7 +2281,7 @@ iwm_awdl_tx_teardown(struct iwm_softc *sc)
     queue.scd_queue = kIwmAwdlTxQueue;
     queue.enable = IWM_SCD_CFG_DISABLE_QUEUE;
     queue.sta_id = IWM_MONITOR_STA_ID;
-    queue.tid = IWM_MAX_TID_COUNT;
+    queue.tid = awdlBaEnabled ? kAwdlBaTid : IWM_MAX_TID_COUNT;
     err = iwm_send_cmd_pdu(sc, IWM_SCD_QUEUE_CFG, 0, sizeof(queue), &queue);
     if (!live())
         return ECANCELED;
@@ -2295,7 +2331,8 @@ iwm_awdl_ba_apply(struct iwm_softc *sc)
     cmd.modify_mask = IWM_STA_MODIFY_QUEUES | IWM_STA_MODIFY_TID_DISABLE_TX;
     cmd.mac_id_n_color = htole32(awdlMacIdColor);
     cmd.tfd_queue_msk = htole32(1U << kIwmAwdlTxQueue);
-    cmd.tid_disable_tx = htole16(0x0000);
+    // D11: enable only the AWDL session's TID; the queue's TID in SCD is kAwdlBaTid.
+    cmd.tid_disable_tx = htole16(uint16_t(~(1U << kAwdlBaTid)));
     cmd.station_flags = htole32(IWM_STA_FLG_FAT_EN_20MHZ | IWM_STA_FLG_MIMO_EN_SISO);
     cmd.station_flags_msk = htole32(IWM_STA_FLG_FAT_EN_MSK | IWM_STA_FLG_MIMO_EN_MSK);
     const bool haveStaType = isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_STA_TYPE);
@@ -2347,7 +2384,7 @@ iwm_awdl_ba_request(struct iwm_softc *sc)
     // ACKs on addr1 either way, but only a matching BSSID makes it act on the
     // frame. Our own sync frames use this same constant.
     const size_t length = ItlAWDL::buildAddbaRequest(frame, sizeof(frame), awdlAwSyncAddr,
-        sc->sc_awdl_addr, ItlAWDL::kIwmRxAwdlBssid, awdlBaToken, 0, 64, 0, 0, true);
+        sc->sc_awdl_addr, ItlAWDL::kIwmRxAwdlBssid, awdlBaToken, kAwdlBaTid, 64, 0, 0, true);
     if (!length) {
         ++awdlBaErrors;
         return EINVAL;
@@ -2390,7 +2427,7 @@ iwm_awdl_tx_submit(struct iwm_softc *sc, mbuf_t packet, const uint8_t *address)
         const size_t qlen = mbuf_len(packet);
         memmove(frameBytes + 26, frameBytes + 24, qlen - 24);
         frameBytes[0] = 0x88;
-        frameBytes[24] = 0x00;
+        frameBytes[24] = uint8_t(kAwdlBaTid);
         frameBytes[25] = 0x00;
         mbuf_setlen(packet, qlen + 2);
         mbuf_pkthdr_setlen(packet, qlen + 2);
@@ -2454,6 +2491,16 @@ iwm_awdl_tx_complete(struct iwm_softc *sc, struct iwm_tx_resp *response, uint8_t
     if (next == ring.tail || !iwm_txq_advance_valid(&ring, next))
         return;
 
+    // D10: one tx response can cover a whole A-MPDU. Count the runs so
+    // aggregation (or its absence) is visible without a radio capture.
+    const int aggRun = (next - ring.tail + IWM_TX_RING_COUNT) % IWM_TX_RING_COUNT;
+    if (aggRun > 1) {
+        ++awdlTx.aggRuns;
+        awdlTx.aggFrames += (uint32_t)aggRun;
+        if ((uint32_t)aggRun > awdlTx.aggMax)
+            awdlTx.aggMax = (uint32_t)aggRun;
+    }
+
     const uint32_t status = le16toh(iwl_mvm_get_agg_status(sc, response)->status) & IWM_TX_STATUS_MSK;
     const bool ok = status == IWM_TX_STATUS_SUCCESS || status == IWM_TX_STATUS_DIRECT_DONE;
     awdlTx.lastStatus = status;
@@ -2477,6 +2524,40 @@ iwm_awdl_tx_complete(struct iwm_softc *sc, struct iwm_tx_resp *response, uint8_t
     }
     awdlTx.lastProgress = ring.queued ? iwmAwdlTxUptimeUS() : 0;
     awdlLastCompleteUS = iwmAwdlTxUptimeUS();
+    awdlLastCompleteUS = iwmAwdlTxUptimeUS();
+}
+
+// D11: BA notification for the AWDL aggregate queue. scd_ssn is the first
+// frame the firmware's BA window still expects to retransmit, so everything
+// before it is done and can be reclaimed, exactly like the AP station path in
+// iwm_rx_tx_ba_notif().
+void ItlIwm::
+iwm_awdl_ba_notif(struct iwm_softc *sc, struct iwm_ba_notif *ba)
+{
+    auto &ring = sc->txq[kIwmAwdlTxQueue];
+    ++awdlTx.aggBaRuns;
+    awdlTx.aggBaTxed += ba->txed;
+    awdlTx.aggBaAcked += ba->txed_2_done;
+    if (ba->txed > awdlTx.aggBaMax)
+        awdlTx.aggBaMax = ba->txed;
+    const int next = IWM_AGG_SSN_TO_TXQ_IDX(le16toh(ba->scd_ssn));
+    if (next == ring.tail || !iwm_txq_advance_valid(&ring, next))
+        return;
+    while (ring.tail != next) {
+        const int slot = ring.tail;
+        auto &entry = ring.data[slot];
+        ring.tail = (slot + 1) % IWM_TX_RING_COUNT;
+        if (!entry.m)
+            continue;
+        if (ieee80211_is_data(entry.fc))
+            ++awdlTx.dataOK;
+        else
+            ++awdlTx.ok;
+        --ring.queued;
+        iwm_reset_sched(sc, ring.qid, slot, IWM_MONITOR_STA_ID);
+        iwm_txd_done(sc, &entry);
+    }
+    awdlTx.lastProgress = ring.queued ? iwmAwdlTxUptimeUS() : 0;
     awdlLastCompleteUS = iwmAwdlTxUptimeUS();
 }
 
@@ -2645,11 +2726,16 @@ iwm_awdl_tx_tick(struct iwm_softc *sc, uint8_t channel, const uint8_t *address)
 
     // M1: data only, and only when the peer's window is actually known. Sync
     // frames keep their own cadence so our timing advertisement is unaffected.
+    // D9: pass dozing = !dataActive so the 2 ms awake-start gate only applies
+    // when the peer is idle; during bulk data only the away entries pause us.
     uint64_t holdUS = 0;
-    if (iwm_aw_sync_wait(now, &holdUS))
+    if (iwm_aw_sync_wait(now, &holdUS, !dataActive))
         return 0;
 
-    for (unsigned sent = 0; sent < 8 && ring.queued < kIwmAwdlTxWindow; ++sent) {
+    // D8: push up to 32 frames per 2 ms tick so the firmware always has a batch
+    // waiting when it starts an A-MPDU (AGG_START). With only 8 it drained each
+    // frame before the next arrived and the Ba session never aggregated.
+    for (unsigned sent = 0; sent < 32 && ring.queued < kIwmAwdlTxWindow; ++sent) {
         mbuf_t packet = nullptr;
         const auto built = itlAWDLBuildTransmit(getController(), &packet);
         if (built != kIOReturnSuccess || !packet) {
@@ -2680,6 +2766,15 @@ iwm_awdl_tx_publish()
     root->setProperty("ITLAWDLIwmTxQueued", com.txq[kIwmAwdlTxQueue].queued, 32);
     root->setProperty("ITLAWDLIwmTxSubmitErrors", awdlTx.submitErrors, 32);
     root->setProperty("ITLAWDLIwmTxNoStatus", awdlTx.noStatus, 32);
+    root->setProperty("ITLAWDLIwmTxAggRuns", awdlTx.aggRuns, 32);
+    root->setProperty("ITLAWDLIwmTxAggFrames", awdlTx.aggFrames, 32);
+    root->setProperty("ITLAWDLIwmTxAggMax", awdlTx.aggMax, 32);
+    root->setProperty("ITLAWDLIwmTxAggBaRuns", awdlTx.aggBaRuns, 32);
+    root->setProperty("ITLAWDLIwmTxAggBaTxed", awdlTx.aggBaTxed, 32);
+    root->setProperty("ITLAWDLIwmTxAggBaAcked", awdlTx.aggBaAcked, 32);
+    root->setProperty("ITLAWDLIwmTxAggBaMax", awdlTx.aggBaMax, 32);
+    root->setProperty("ITLAWDLIwmQueueConflict", awdlTx.queueConflict, 32);
+    root->setProperty("ITLAWDLIwmStaAggMask", uint32_t(com.agg_queue_mask), 32);
     const uint64_t txNowUS = iwmAwdlTxUptimeUS();
     root->setProperty("ITLAWDLIwmTxAgeMS", awdlTx.lastProgress ?
         uint32_t((txNowUS - awdlTx.lastProgress) / 1000) : 0xffffffff, 32);

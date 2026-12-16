@@ -547,13 +547,16 @@ void ItlIwm::iwm_aw_sync_note(const uint8_t *frame, size_t length, unsigned chan
 // Returns true when the caller should hold the frame: the peer is known, its
 // schedule is fresh, and we are outside its window. Anything unknown lets the
 // frame go out exactly as it does today, so this can never be worse than blind.
-bool ItlIwm::iwm_aw_sync_wait(uint64_t nowUS, uint64_t *waitUS)
+bool ItlIwm::iwm_aw_sync_wait(uint64_t nowUS, uint64_t *waitUS, bool dozing)
 {
     if (!awdlAwSyncEnabled || !waitUS)
         return false;
     // Same gate iwx uses: away entries and "on our channel but past the first
     // window" are both worth waiting for, within the cap below.
-    const auto gate = awdlAwSyncSched.sendGate(nowUS, true, kAwSyncWindowUS);
+    // D9: dozing is only true when the peer is idle. During bulk data the peer
+    // is receiving continuously and is awake across its whole on-channel AW, so
+    // the 2 ms awake-start window must not be applied (it held ~55% of ticks).
+    const auto gate = awdlAwSyncSched.sendGate(nowUS, dozing, kAwSyncWindowUS);
     if (gate == ItlAWDL::PeerSchedule::SendGate::Open)
         return false;
     const uint64_t wait = awdlAwSyncSched.usUntilPresentAw(nowUS, false);
@@ -1597,9 +1600,10 @@ void ItlIwm::iwm_awdl_tick()
         // Holding the fast cadence for 10 s keeps an AirDrop pause from dropping
         // the tick back to the 20 ms / 4 frame crawl, which a pause-then-resume
         // pattern would otherwise pay for on every cycle.
-        // 2 ms and 8 frames per tick leaves room in the timeline for the peer's
-        // feedback frames; a 1 ms / 48 frame burst starves them and the transfer
-        // stalls around 30 MB with both directions idle.
+        // 2 ms and 32 frames per tick (D8) is the first point past 8 where the
+        // firmware can batch real A-MPDUs; a 1 ms / 48 frame burst starves the
+        // peer's feedback and the transfer stalls around 30 MB with both
+        // directions idle, so keep the cadence at 2 ms.
         if (lastData && iwm_awdl_now_us() - lastData < 10000000)
             delay = 2;
     }

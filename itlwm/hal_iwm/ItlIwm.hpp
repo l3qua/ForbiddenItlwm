@@ -339,6 +339,7 @@ public:
     int    iwm_awdl_tx_tick(struct iwm_softc *, uint8_t channel, const uint8_t *address);
     void   iwm_awdl_tx_publish();
     void   iwm_awdl_tx_complete(struct iwm_softc *, struct iwm_tx_resp *, uint8_t index);
+    void   iwm_awdl_ba_notif(struct iwm_softc *, struct iwm_ba_notif *);
     int    iwm_awdl_tx_submit(struct iwm_softc *, mbuf_t, const uint8_t *address);
     void   iwm_awdl_roc_tx_tick(uint64_t now);
     void   iwm_awdl_roc_tx_complete(struct iwm_tx_resp *, uint8_t index);
@@ -490,6 +491,14 @@ private:
         uint32_t dataFailed = 0;
         uint32_t rate = 0;
         uint32_t antenna = 0;
+        uint32_t aggRuns = 0;   // D10: tx completions that covered more than one frame
+        uint32_t aggFrames = 0; // total frames those completions covered
+        uint32_t aggMax = 0;    // largest single completion run
+        uint32_t aggBaRuns = 0; // D11: BA notifications that reclaimed an aggregate queue
+        uint32_t aggBaTxed = 0; // frames the firmware reported as sent in those BA notifications
+        uint32_t aggBaAcked = 0;// of those, acknowledged
+        uint32_t aggBaMax = 0;  // largest txed in one BA notification
+        uint32_t queueConflict = 0; // setup refused because the AP link owns the queue
     } awdlTx;
 #endif
 
@@ -534,7 +543,7 @@ private:
     void iwm_awdl_fault(int error, bool firmwareInterrupt = false, const char *reason = nullptr);
     void iwm_awdl_publish();
     void iwm_aw_sync_note(const uint8_t *frame, size_t length, unsigned channel, uint64_t nowUS);
-    bool iwm_aw_sync_wait(uint64_t nowUS, uint64_t *waitUS);
+    bool iwm_aw_sync_wait(uint64_t nowUS, uint64_t *waitUS, bool dozing = true);
     int  iwm_awdl_ba_request(struct iwm_softc *sc);
     int  iwm_awdl_ba_apply(struct iwm_softc *sc);
     void iwm_aw_sync_publish();
