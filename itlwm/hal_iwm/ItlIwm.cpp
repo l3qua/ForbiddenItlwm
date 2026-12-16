@@ -298,7 +298,14 @@ bool itlAWDLAwStartIwm(uint8_t *out, uint64_t *nextInUS)
         return false;
     ItlAWDL::PeerSchedule &s = g_iwmAwdl->iwmAwSyncSched();
     const uint64_t now = iwm_awdl_now_us();
-    if (!s.fresh(now) || !s.eawUS)
+    // D7: the AW window is the listener's own AF clock, not the peer's. Real chips keep
+    // reporting AW starts every EAW while sync is enabled even when the peer has nothing to
+    // say; the peer's sync frames only phase-align the anchor. Gating on s.fresh() stalled
+    // the events for 20+ s stretches (kPeerScheduleStaleUS=2 s < the iPad's sync cadence)
+    // and IO80211AWDLPeerManager went straight back to its per-second "Did not get AW start
+    // event ... checking election" storm. Gate on calibration only: eawUS known means the
+    // period is learned; the anchor free-runs between frames.
+    if (!s.eawUS)
         return false;
     uint64_t into = 0;
     const uint32_t eaw = s.eawAt(now, &into);
@@ -528,6 +535,9 @@ void ItlIwm::iwm_aw_sync_note(const uint8_t *frame, size_t length, unsigned chan
         memcpy(awdlAwSyncAddr, source, sizeof(awdlAwSyncAddr));
         awdlAwSyncSched.reset();
         ++awdlAwSyncReset;
+        // D7: the EAW counter restarts at 0 after a reset; drop the old dedup state
+        // so the first boundary of the new anchor posts immediately.
+        g_iwmAwStartHaveLast = false;
     }
     awdlAwSyncSched.note(info, nowUS, uint8_t(channel));
     awdlAwSyncSched.notePeerFrame(nowUS, uint8_t(channel));

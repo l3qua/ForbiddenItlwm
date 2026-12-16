@@ -16,7 +16,11 @@
 namespace ItlAWDL {
 
 constexpr unsigned kPeerSeqEntries = 16;
-constexpr uint64_t kPeerScheduleStaleUS = 2000000;  // No sync heard for this long: don't pause.
+// D7: the iPad's sync cadence is several seconds, so 2 s forced a full re-anchor on nearly
+// every frame (fresh() already false at arrival) - the AW phase jumped constantly and the
+// AW start events arrived 12-165 ms off the kernel's expected 65 ms EAW grid. Longer window:
+// frames land while still fresh and take the smooth phase-adjust path in note() instead.
+constexpr uint64_t kPeerScheduleStaleUS = 8000000;  // No sync heard for this long: don't pause.
 constexpr uint64_t kPeerPauseEarlyUS = 3000;        // Pause this long before the peer leaves.
 constexpr uint64_t kPeerResumeLateUS = 1000;        // Resume this long after it returns.
 constexpr uint64_t kPeerPauseMaxUS = 150000;        // Longest pause when the away run isn't known.
