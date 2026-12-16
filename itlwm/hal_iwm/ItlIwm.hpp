@@ -500,6 +500,13 @@ public:
     struct iwm_softc com;
 
 #if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+    // AW start/end event builders (free functions in ItlIwm.cpp) run on the watchdog
+    // work loop and need the peer schedule and the synced peer's address.
+    ItlAWDL::PeerSchedule &iwmAwSyncSched() { return awdlAwSyncSched; }
+    const uint8_t *iwmAwSyncAddr() const { return awdlAwSyncAddr; }
+#endif
+
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
 private:
     static void iwm_awdl_timeout(void *);
     static void iwm_awdl_task(void *);

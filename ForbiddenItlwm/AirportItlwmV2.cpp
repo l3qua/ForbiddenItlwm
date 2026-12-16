@@ -251,6 +251,18 @@ static ItlInfra::Roam itlRoam;
 // APPLE80211_M_AWDL_AVAILABILITY_WINDOW_START on the AWDL interface at each extended AW of the follower's clock.
 extern bool itlAWDLAwStart(uint8_t *out36, uint64_t *nextInUS);
 extern bool itlAWDLAwEnd(uint8_t *out, size_t length);
+// The iwm backend has no scheduler, so it builds the same payloads from its PeerSchedule
+// clock and macOS's own channel plan (ItlIwm.cpp). It registers those builders at attach;
+// the iwx functions above stay the default.
+extern bool itlAWDLAwStartIwm(uint8_t *out36, uint64_t *nextInUS);
+extern bool itlAWDLAwEndIwm(uint8_t *out, size_t length);
+static bool (*itlAwStartBuilder)(uint8_t *, uint64_t *) = itlAWDLAwStart;
+static bool (*itlAwEndBuilder)(uint8_t *, size_t) = itlAWDLAwEnd;
+void itlAWDLBuildersUseIwm(bool use)
+{
+    itlAwStartBuilder = use ? itlAWDLAwStartIwm : itlAWDLAwStart;
+    itlAwEndBuilder = use ? itlAWDLAwEndIwm : itlAWDLAwEnd;
+}
 static int itlAwStartState;   // 0 not read yet, 1 off, 2 on
 static IOTimerEventSource *itlAwStartTimer;
 static uint32_t itlAwStartPosted, itlAwStartIdle, itlAwStartWatch;
@@ -3472,17 +3484,20 @@ static void itlAwStartFire(OSObject *owner, IOTimerEventSource *sender)
             static_cast<ItlAWDLInterface *>(self->fAWDLInterface)->runPeerCache();
     }
     // close the AW that just ended before opening the next one, as the chip does.
+    // AW events must reach IO80211AWDLPeerManager::reportDataPathEvents, which the kernel
+    // wires to IO80211Controller::postMessage (as AppleBCMWLANProximityInterface's producers
+    // do). Posting on the interface object alone stays in the interface's own dispatch and
+    // the peer manager never sees it - "Did not get AW start event" keeps storming.
     uint8_t end[40];
-    if (self->fAWDLInterface && itlAWDLAwEnd(end, sizeof(end)))
-        static_cast<ItlAWDLInterface *>(self->fAWDLInterface)->postMessage(APPLE80211_M_AWDL_AVAILABILITY_WINDOW_END, end,
-                                                                          sizeof(end), false);
-    if (self->fAWDLInterface && itlAWDLAwStart(ev, &next)) {
+    if (self->fAWDLInterface && itlAwEndBuilder(end, sizeof(end)))
+        self->postMessage(self->fAWDLInterface, APPLE80211_M_AWDL_AVAILABILITY_WINDOW_END, end,
+                          sizeof(end), false);
+    if (self->fAWDLInterface && itlAwStartBuilder(ev, &next)) {
         // D3: IO80211 samples the station's traffic from its AW-start handling (monitorInfraTraffic), so the
         // counts go in right before each AW start and every sample sees its own interval. A 1 s feed against
         // IO80211's ~1.049 s sample counted one interval twice about every 21 samples.
         ++itlInfraFeedsAw;
         self->reportInfraTraffic();
-        auto awdl = static_cast<ItlAWDLInterface *>(self->fAWDLInterface);
 #if defined(ITL_VENTURA)
         // Ventura 22H730: reportDataPathEvents' AW-start case copies the u32 at +0x04 into the peer manager's sync
         // state (ivars +0x4104; printState: 0 Stopped, 1 Master, 2 Slave, 3 NeMaster). actionFrameProcessInput drops
@@ -3499,13 +3514,13 @@ static void itlAwStartFire(OSObject *owner, IOTimerEventSource *sender)
             }
         }
 #endif
-        awdl->postMessage(APPLE80211_M_AWDL_AVAILABILITY_WINDOW_START, ev, sizeof(ev), false);
+        self->postMessage(self->fAWDLInterface, APPLE80211_M_AWDL_AVAILABILITY_WINDOW_START, ev, sizeof(ev), false);
         ++itlAwStartPosted;
         // D5: event 46 when the role changes, as the chip's master and slave events do.
         if (const uint32_t role = itlSyncRole.update(true, itlAWDLAwStartFollowing != 0)) {
             uint8_t payload[16] = {};
             memcpy(payload, &role, sizeof(role));
-            awdl->postMessage(46 /* sync role */, payload, sizeof(payload), false);
+            self->postMessage(self->fAWDLInterface, 46 /* sync role */, payload, sizeof(payload), false);
         }
     } else {
         ++itlAwStartIdle;

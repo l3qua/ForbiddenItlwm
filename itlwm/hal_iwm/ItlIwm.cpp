@@ -20,12 +20,21 @@ extern bool itlAWDLFlag(const char *);
 #endif
 #include "IwmAWDLPolicy.hpp"
 
+// The AW start/end event builders defined below run from AirportItlwmV2's -itlawstart
+// timer and need this device's peer schedule; there is one AWDL radio, so one pointer.
+static ItlIwm *g_iwmAwdl;
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+void itlAWDLBuildersUseIwm(bool);
+#endif
+
 #define super ItlHalService
 OSDefineMetaClassAndStructors(ItlIwm, ItlHalService)
 
 void ItlIwm::
 detach(IOPCIDevice *device)
 {
+    if (g_iwmAwdl == this)
+        g_iwmAwdl = nullptr;
 #ifdef AIRPORT_VTD
     getMainCommandGate()->runAction(
         [](OSObject *, void *arg0, void *arg1, void *, void *) -> IOReturn {
@@ -80,6 +89,11 @@ detach(IOPCIDevice *device)
 bool ItlIwm::
 attach(IOPCIDevice *device)
 {
+    g_iwmAwdl = this;
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+    // The -itlawstart timer in AirportItlwmV2.cpp builds AW start/end payloads here.
+    itlAWDLBuildersUseIwm(true);
+#endif
 #if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
     awdlRxSampleEnabled = false;
     awdlFaultReason = "none";
@@ -259,6 +273,97 @@ uint64_t iwm_awdl_now_us()
     return ns / 1000;
 }
 }
+
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+// ---- AW start / end event builders, driven by AirportItlwmV2's -itlawstart timer ----
+// The glue posts APPLE80211_M_AWDL_AVAILABILITY_WINDOW_START (41) / END (43) on the AWDL
+// interface; IO80211AWDLPeerManager::monitorAWEvents reads them as the AW start event that
+// stops its per-second "checking election" warnings. iwx builds these from its scheduler;
+// iwm builds them from the peer's schedule (PeerSchedule clock) and macOS's own channel
+// plan, so the kernel finally sees the AW that the force mode has been driving all along.
+// The glue picks these via itlAWDLBuildersUseIwm(true) at attach; the iwx functions keep
+// their names and stay the default.
+extern volatile uint32_t itlAWDLSyncOn;
+extern volatile uint32_t itlAWDLAwStartFollowing;
+void itlAWDLBuildersUseIwm(bool);
+static uint32_t g_iwmAwStartLastEaw;
+static bool g_iwmAwStartHaveLast = false, g_iwmAwOpen = false;
+static uint64_t g_iwmAwOpenStartUS = 0;
+
+bool itlAWDLAwStartIwm(uint8_t *out, uint64_t *nextInUS)
+{
+    if (nextInUS)
+        *nextInUS = 100000;
+    if (!out || !nextInUS || !g_iwmAwdl || !itlAWDLSyncOn)
+        return false;
+    ItlAWDL::PeerSchedule &s = g_iwmAwdl->iwmAwSyncSched();
+    const uint64_t now = iwm_awdl_now_us();
+    if (!s.fresh(now) || !s.eawUS)
+        return false;
+    uint64_t into = 0;
+    const uint32_t eaw = s.eawAt(now, &into);
+    if (g_iwmAwStartHaveLast && eaw == g_iwmAwStartLastEaw) {
+        // The glue clamps the timer to 200 ms, which fires early on long extended AWs:
+        // nothing new to post, come back at the boundary.
+        *nextInUS = s.eawUS - into;
+        return false;
+    }
+    g_iwmAwStartHaveLast = true;
+    g_iwmAwStartLastEaw = eaw;
+    const uint64_t start = now - into;
+    *nextInUS = s.eawUS - into;
+    // macOS's own entry for this slot, as sanityCheckAWStart compares it; 0 stays 0.
+    uint8_t plan[16] = {};
+    uint32_t planVersion = 0;
+    itlAWDLIwmChannelPlan(plan, &planVersion);
+    const uint32_t ch = plan[eaw & 15];
+    memset(out, 0, 36);
+    const uint16_t seq = uint16_t(eaw * 4);
+    out[0] = uint8_t(seq);
+    out[1] = uint8_t(seq >> 8);
+    itlAWDLAwStartFollowing = 1;                          // we always follow the peer
+    memcpy(out + 0x08, g_iwmAwdl->iwmAwSyncAddr(), 6);    // Master
+    memcpy(out + 0x0e, g_iwmAwdl->iwmAwSyncAddr(), 6);    // TopMaster
+    const uint32_t ts = uint32_t(start);
+    out[0x14] = uint8_t(ts >> 24);
+    out[0x15] = uint8_t(ts >> 16);
+    out[0x16] = uint8_t(ts >> 8);
+    out[0x17] = uint8_t(ts);
+    const uint32_t version = 1;
+    memcpy(out + 0x18, &version, 4);
+    memcpy(out + 0x1c, &ch, 4);
+    const uint32_t flags = !ch ? 0 : 0x2 /* 20 MHz */ | (ch <= 14 ? 0x8u /* 2.4 GHz */ : 0x10u /* 5 GHz */);
+    memcpy(out + 0x20, &flags, 4);
+    g_iwmAwOpen = true;
+    g_iwmAwOpenStartUS = start;
+    return true;
+}
+
+bool itlAWDLAwEndIwm(uint8_t *out, size_t length)
+{
+    if (!out || length < 40 || !g_iwmAwdl || !g_iwmAwOpen)
+        return false;
+    ItlAWDL::PeerSchedule &s = g_iwmAwdl->iwmAwSyncSched();
+    if (!s.eawUS)
+        return false;
+    const uint64_t end = g_iwmAwOpenStartUS + s.eawUS;
+    const uint64_t now = iwm_awdl_now_us();
+    if (now < end)
+        return false;
+    memset(out, 0, length);
+    const uint32_t ts = uint32_t(end);
+    out[0x04] = uint8_t(ts >> 24);
+    out[0x05] = uint8_t(ts >> 16);
+    out[0x06] = uint8_t(ts >> 8);
+    out[0x07] = uint8_t(ts);
+    // Intel firmware keeps beacon tracking to itself: one per 102.4 ms while the
+    // station has a channel, as the iwx estimate does.
+    const uint32_t beacons = uint32_t((now - g_iwmAwOpenStartUS) / 102400);
+    memcpy(out + 0x0c, &beacons, 4);
+    g_iwmAwOpen = false;
+    return true;
+}
+#endif
 
 void ItlIwm::iwm_awdl_publish()
 {
