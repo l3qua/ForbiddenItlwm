@@ -189,6 +189,12 @@ attach(IOPCIDevice *device)
              * -itlawdliwmstallrec instead of opt-out. */
             awdlStallRecoverEnabled =
                 PE_parse_boot_argn("-itlawdliwmstallrec", &argument, sizeof(argument));
+            /* No-association listener: with Wi-Fi on but no network joined, bind the
+             * AWDL LISTENER MAC alone to the idle station PHY on an allowed AWDL
+             * channel. Distinct name so it cannot be swallowed by the -itlawdlno*
+             * probes (none of them starts with noap). */
+            awdlStandaloneEnabled = awdlEnabled &&
+                PE_parse_boot_argn("-itlawdlnoap", &argument, sizeof(argument));
             /* TXOP 突发：-itlwtxop=<微秒> 给 EDCA 填 txop，-itlawdliwmvo 把数据放 VO。
              * PE_parse_boot_argn 对 -itlawdliwm* 这串名字会做前缀吞并，实测
              * 用 -itlawdliwmtxop / -itlawdliwmxtxop 都只能拿回布尔 1；改成
@@ -244,6 +250,11 @@ attach(IOPCIDevice *device)
             getController()->setProperty("ITLAWDLAPCapBoundCDB",
                 (uint32_t)(isset(com.sc_enabled_capa, IWM_UCODE_TLV_CAPA_BINDING_CDB_SUPPORT) ? 1 : 0), 32);
             iwm_awdl_publish();
+            // Standalone mode must start ticking at attach time: when the interface
+            // comes up without a network there is no newstate transition to arm it,
+            // and the listener otherwise sat in "waiting-for-link" forever.
+            if (awdlStandaloneEnabled)
+                iwm_awdl_arm(1000);
         } else {
             auto *controller = getController();
             controller->setProperty("ITLAWDLCoexStage", "missing-iwm-software-queue");
@@ -379,11 +390,26 @@ void ItlIwm::iwm_awdl_publish()
 {
     auto *controller = getController();
     controller->setProperty("ITLAWDLCoexAdded", awdlBound && !awdlBlocked && !awdlBusy);
+    controller->setProperty("ITLAWDLCoexStandalone", awdlStandaloneEnabled);
+    controller->setProperty("ITLAWDLCoexStandaloneBound", awdlStandaloneBound);
+    controller->setProperty("ITLAWDLCoexStandaloneChannel", uint32_t(awdlStandaloneChannel), 32);
+    controller->setProperty("ITLAWDLCoexStandalonePhyResult", uint32_t(awdlStandalonePhyResult), 32);
     controller->setProperty("ITLAWDLCoexForceMode", awdlForceMode);
     controller->setProperty("ITLAWDLCoexDeviceMatch", awdlDeviceMatch);
     controller->setProperty("ITLAWDLCoexFirmwareMatch", awdlFirmwareMatch);
     controller->setProperty("ITLAWDLCoexChannel", uint32_t(com.sc_awdl_channel), 32);
     controller->setProperty("ITLAWDLCoexStage", awdlStage);
+    {
+        const uint64_t dbgNow = iwm_awdl_now_us();
+        char dbg[160];
+        snprintf(dbg, sizeof(dbg), "flags=0x%x state=%u ready_ms=%lld cand=%u chan=%u blocked_ms=%lld stale_clears=%u",
+                 (unsigned)com.sc_flags, (unsigned)com.sc_ic.ic_state,
+                 awdlReadyAt ? (long long)((int64_t)(awdlReadyAt - dbgNow) / 1000) : -1LL,
+                 awdlCandidateChannel, iwm_awdl_station_channel(),
+                 awdlScanBlockedSince ? (long long)((dbgNow - awdlScanBlockedSince) / 1000) : -1LL,
+                 awdlStaleScanClears);
+        controller->setProperty("ITLAWDLCoexStandaloneDbg", dbg);
+    }
     controller->setProperty("ITLAWDLCoexFaultReason", awdlFaultReason);
     controller->setProperty("ITLAWDLCoexTxRequested", awdlTxEnabled);
     controller->setProperty("ITLAWDLCoexMacResult", uint32_t(awdlMacResult), 32);
@@ -646,6 +672,39 @@ unsigned ItlIwm::iwm_awdl_associated_channel()
     return station < nitems(com.sc_awdl_nvm_flags) && station == phy ? station : 0;
 }
 
+// -itlawdlnoap: the channel the AWDL listener uses when no network is joined.
+// macOS's own 16-entry AWDL sequence is preferred (it already names 149 or 44
+// where the country allows it); a short fixed list is the fallback.
+unsigned ItlIwm::iwm_awdl_standalone_channel()
+{
+    if (!awdlStandaloneEnabled || dmaDetaching ||
+        (com.sc_flags & (IWM_FLAG_SHUTDOWN | IWM_FLAG_HW_ERR | IWM_FLAG_RFKILL)))
+        return 0;
+    auto *ic = &com.sc_ic;
+    // No link means no IFF_RUNNING; the interface being UP with the radio
+    // initialised is enough for the standalone listener (that is its whole point).
+    if (!(IC2IFP(ic)->if_flags & IFF_UP) || ic->ic_opmode != IEEE80211_M_STA)
+        return 0;
+    // A join in progress owns phyctxt[0]; only stand alone while no link is up.
+    if (ic->ic_state == IEEE80211_S_AUTH || ic->ic_state == IEEE80211_S_ASSOC ||
+        ic->ic_state == IEEE80211_S_RUN)
+        return 0;
+    auto permitted = [this](unsigned ch) {
+        return ch && ch < nitems(com.sc_awdl_nvm_flags) && iwm_awdl_channel_permitted(ch);
+    };
+    // Fixed preference: pinning one channel is what makes the listener predictable
+    // for the peer's 149 slots (the associated path is pinned to the AP channel the
+    // same way). 149 first where the country allows it, then 44, then 2.4 GHz.
+    static const unsigned candidates[] = {149, 44, 6, 1, 11, 36, 40, 48, 153, 157, 161, 165};
+    for (unsigned i = 0; i < nitems(candidates); ++i)
+        if (permitted(candidates[i])) {
+            awdlStandaloneChannel = candidates[i];
+            return candidates[i];
+        }
+    awdlStandaloneChannel = 0;
+    return 0;
+}
+
 bool ItlIwm::iwm_awdl_channel_permitted(unsigned channel)
 {
     const auto &ic = com.sc_ic;
@@ -675,8 +734,11 @@ bool ItlIwm::iwm_awdl_channel_listen_permitted(unsigned channel)
 unsigned ItlIwm::iwm_awdl_station_channel()
 {
     const unsigned station = iwm_awdl_associated_channel();
-    const bool permitted = iwm_awdl_channel_permitted(station);
-    return ItlIwmAWDL::sharedChannel(station, station, permitted) ? station : 0;
+    if (station) {
+        const bool permitted = iwm_awdl_channel_permitted(station);
+        return ItlIwmAWDL::sharedChannel(station, station, permitted) ? station : 0;
+    }
+    return iwm_awdl_standalone_channel();
 }
 
 unsigned ItlIwm::iwm_awdl_rx_channel()
@@ -1339,8 +1401,18 @@ int ItlIwm::iwm_awdl_go_beacon(uint32_t macCtx)
 int ItlIwm::iwm_awdl_binding(bool add)
 {
     uint32_t status = 0;
+    uint32_t action = IWM_FW_CTXT_ACTION_MODIFY;
+    uint32_t primary = awdlStationMac;
+    uint32_t second = add ? listenerMac : IWM_FW_CTXT_INVALID;
+    if (awdlStandaloneBound) {
+        // No station MAC exists: bind (or unbind) the listener as the only
+        // MAC on the PHY. A normal join later rebuilds the two-MAC binding.
+        primary = listenerMac;
+        second = IWM_FW_CTXT_INVALID;
+        action = add ? IWM_FW_CTXT_ACTION_ADD : IWM_FW_CTXT_ACTION_REMOVE;
+    }
     const int result = iwm_send_binding(&com, awdlPhy, com.sc_awdl_channel == 6,
-        IWM_FW_CTXT_ACTION_MODIFY, awdlStationMac, add ? listenerMac : IWM_FW_CTXT_INVALID, &status);
+        action, primary, second, &status);
     awdlBindingStatus = status;
     return !result && status ? EIO : result;
 }
@@ -1357,6 +1429,7 @@ void ItlIwm::iwm_awdl_fault(int error, bool firmwareInterrupt, const char *reaso
         (firmwareInterrupt && !awdlBusy && !awdlMacAdded && !awdlBound))
         return;
     awdlBlocked = true;
+    awdlStandaloneBound = false;
     ++awdlFaults;
     awdlLastError = error;
     awdlFaultReason = reason ? reason : (firmwareInterrupt ? "firmware-error" : "command-error");
@@ -1377,7 +1450,11 @@ void ItlIwm::iwm_awdl_reset()
     timeout_del(&awdlTimer);
     task_del(com.sc_nswq, &awdlTask);
     awdlBusy = awdlBound = awdlMacAdded = false;
+    awdlStandaloneBound = false;
+    awdlStandalonePhyDirty = false;
+    awdlStandaloneChannel = 0;
     awdlReadyAt = awdlPublishAt = 0;
+    awdlScanBlockedSince = 0;
     if (awdlRocEnabled) {
         awdlRocStarts += awdlRoc.starts;
         awdlRocEnds += awdlRoc.ends;
@@ -1432,6 +1509,8 @@ int ItlIwm::iwm_awdl_remove()
     }
     ++awdlRemoves;
     awdlMacAdded = awdlBound = false;
+    awdlStandaloneBound = false;
+    awdlStandalonePhyDirty = false;
     com.sc_awdl_channel = 0;
     com.sc_awdl_rx.peers = {};
     iwm_awdl_tx_reset();
@@ -1465,6 +1544,10 @@ int ItlIwm::iwm_awdl_leave()
             if (!result && !that->awdlBlocked) {
                 that->awdlStage = "waiting-for-link";
                 that->iwm_awdl_publish();
+                // With -itlawdlnoap the listener must come straight back on the
+                // standalone channel after a disconnect (newstate SCAN/INIT).
+                if (that->awdlStandaloneEnabled)
+                    that->iwm_awdl_arm(250);
             }
             return result;
         }, this);
@@ -1476,17 +1559,67 @@ void ItlIwm::iwm_awdl_tick()
         (com.sc_flags & (IWM_FLAG_SHUTDOWN | IWM_FLAG_HW_ERR | IWM_FLAG_RFKILL)))
         return;
     const uint64_t now = iwm_awdl_now_us();
+    const unsigned associated = iwm_awdl_associated_channel();
     const unsigned channel = iwm_awdl_station_channel();
-    const unsigned home = awdlRocEnabled ? iwm_awdl_associated_channel() : channel;
+    const unsigned home = awdlRocEnabled ? associated : channel;
     uint8_t address[IEEE80211_ADDR_LEN] = {};
     const bool addressReady = home && itlAWDLIwmAddress(getController(), address) &&
         memcmp(address, etheranyaddr, sizeof(address)) && !IEEE80211_IS_MULTICAST(address) &&
         memcmp(address, com.sc_ic.ic_myaddr, sizeof(address));
+    // A real association came up while the standalone listener was bound.
+    // iwm_auth() added the station MAC and rebound phyctxt[0] to it, which
+    // replaced our listener-only mac list, so drop the listener context only
+    // (never send a binding remove that would unbind the station) and rebuild
+    // the normal station+listener binding on a later tick.
+    if (awdlBound && awdlStandaloneBound && associated) {
+        if (awdlBlocked || awdlBusy)
+            return;
+        awdlBusy = true;
+        const unsigned epoch = awdlEpoch;
+        int result = awdlTxEnabled ? iwm_awdl_tx_teardown(&com) : 0;
+        if (!result && epoch == awdlEpoch && !awdlBlocked)
+            result = awdlMacResult = iwm_awdl_mac(IWM_FW_CTXT_ACTION_REMOVE);
+        if (epoch != awdlEpoch)
+            return;
+        awdlBusy = false;
+        if (result) {
+            iwm_awdl_fault(result);
+            return;
+        }
+        awdlStandaloneBound = false;
+        awdlStandalonePhyDirty = false;
+        awdlMacAdded = awdlBound = false;
+        awdlReadyAt = 0;
+        com.sc_awdl_channel = 0;
+        com.sc_awdl_rx.peers = {};
+        iwm_awdl_tx_reset();
+        ++awdlRemoves;
+        iwm_awdl_arm(1);
+        return;
+    }
     if (awdlBound && (!addressReady || channel != com.sc_awdl_channel ||
                       memcmp(address, com.sc_awdl_addr, sizeof(address)))) {
         if (iwm_awdl_remove())
             return;
         awdlReadyAt = 0;
+    }
+    // A scan moves the radio off the standalone channel. Re-assert phyctxt[0]
+    // on the AWDL channel once the scan is over so the listener is back on it.
+    if (awdlBound && awdlStandaloneBound && !awdlBlocked) {
+        if (com.sc_flags & (IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN)) {
+            awdlStandalonePhyDirty = true;
+        } else if (awdlStandalonePhyDirty) {
+            struct ieee80211_channel *chan = &com.sc_ic.ic_channels[com.sc_awdl_channel];
+            if (chan->ic_freq) {
+                awdlStandalonePhyResult = iwm_phy_ctxt_update(&com,
+                    &com.sc_phyctxt[0], chan, 1, 1, 0);
+                if (awdlStandalonePhyResult) {
+                    iwm_awdl_fault(awdlStandalonePhyResult);
+                    return;
+                }
+            }
+            awdlStandalonePhyDirty = false;
+        }
     }
     // Plan mode keeps the listener bound to the station PHY while the AUX
     // station visits off-channel entries from macOS's sequence.
@@ -1537,14 +1670,65 @@ void ItlIwm::iwm_awdl_tick()
             IEEE80211_ADDR_COPY(awdlCandidateAddr, address);
         }
         awdlStage = "settling";
-        if (now >= awdlReadyAt && !(com.sc_flags & (IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN))) {
-            const auto *bss = reinterpret_cast<const iwm_node *>(com.sc_ic.ic_bss);
-            awdlStationMac = IWM_FW_CMD_ID_AND_COLOR(bss->in_id, bss->in_color);
-            if (awdlStationMac == listenerMac) {
-                iwm_awdl_fault(EINVAL);
-                return;
+        const bool standalone = associated == 0;
+        // A lost scan-complete notification leaves IWM_FLAG_SCANNING set and the
+        // station parked in S_SCAN forever when it is unassociated (normal scans
+        // finish in ~3 s). That kept the standalone listener in "settling" until
+        // the next reboot. Drop the stale flag after 8 s so the listener binds;
+        // the scan state machine recovers on its own timeout if it ever wakes.
+        if (standalone && (com.sc_flags & (IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN))) {
+            if (!awdlScanBlockedSince)
+                awdlScanBlockedSince = now;
+            else if (now - awdlScanBlockedSince > 8000000ULL) {
+                com.sc_flags &= ~(IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN);
+                if (com.sc_ic.ic_state == IEEE80211_S_SCAN)
+                    com.sc_ic.ic_state = IEEE80211_S_INIT;
+                awdlScanBlockedSince = 0;
+                ++awdlStaleScanClears;
             }
-            awdlPhy = IWM_FW_CMD_ID_AND_COLOR(bss->in_phyctxt->id, bss->in_phyctxt->color);
+        } else {
+            awdlScanBlockedSince = 0;
+        }
+        const bool canBind = now >= awdlReadyAt &&
+            !(com.sc_flags & (IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN));
+        struct ieee80211_channel *standaloneChan = nullptr;
+        if (canBind && standalone) {
+            standaloneChan = &com.sc_ic.ic_channels[channel];
+            if (!standaloneChan->ic_freq) {
+                awdlReadyAt = 0;
+                awdlStage = "waiting-for-eligible-link";
+                standaloneChan = nullptr;
+            }
+        }
+        if (canBind && (!standalone || standaloneChan)) {
+            if (standalone) {
+                // No station MAC exists: put the idle station PHY on the AWDL
+                // channel and bind only the listener MAC to it.
+                if (com.sc_phyctxt[0].channel != standaloneChan) {
+                    awdlStandalonePhyResult = iwm_phy_ctxt_update(&com,
+                        &com.sc_phyctxt[0], standaloneChan, 1, 1, 0);
+                    if (awdlStandalonePhyResult) {
+                        iwm_awdl_fault(awdlStandalonePhyResult);
+                        return;
+                    }
+                } else {
+                    awdlStandalonePhyResult = 0;
+                }
+                if (com.sc_ic.ic_bss)
+                    com.sc_ic.ic_bss->ni_chan = standaloneChan;
+                awdlStationMac = IWM_FW_CTXT_INVALID;
+                awdlPhy = IWM_FW_CMD_ID_AND_COLOR(com.sc_phyctxt[0].id, com.sc_phyctxt[0].color);
+                awdlStandaloneBound = true;
+            } else {
+                const auto *bss = reinterpret_cast<const iwm_node *>(com.sc_ic.ic_bss);
+                awdlStationMac = IWM_FW_CMD_ID_AND_COLOR(bss->in_id, bss->in_color);
+                if (awdlStationMac == listenerMac) {
+                    iwm_awdl_fault(EINVAL);
+                    return;
+                }
+                awdlPhy = IWM_FW_CMD_ID_AND_COLOR(bss->in_phyctxt->id, bss->in_phyctxt->color);
+                awdlStandaloneBound = false;
+            }
             IEEE80211_ADDR_COPY(com.sc_awdl_addr, address);
             com.sc_awdl_channel = channel;
             awdlBusy = true;
@@ -1570,7 +1754,9 @@ void ItlIwm::iwm_awdl_tick()
             }
             awdlBound = true;
             ++awdlAdds;
-            awdlStage = awdlTxEnabled ? "shared-phy-tx-rx" : "shared-phy-rx";
+            awdlStage = standalone
+                ? (awdlTxEnabled ? "standalone-tx-rx" : "standalone-rx")
+                : (awdlTxEnabled ? "shared-phy-tx-rx" : "shared-phy-rx");
         }
     }
     if (awdlTxEnabled && iwm_awdl_active(&com)) {

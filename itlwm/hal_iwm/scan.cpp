@@ -961,6 +961,20 @@ iwm_scan(struct iwm_softc *sc)
     struct _ifnet *ifp = IC2IFP(ic);
     int err;
     
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+    // -itlawdlnoap: with no network joined the PHY has to stay on the standalone
+    // AWDL channel so the listener can hear the peer and its own sync frames
+    // complete. Report the SCAN transition (iwm_init() waits for it) but never
+    // ask the firmware to sweep channels, which otherwise yanks the radio off
+    // 149 every ~3 s and keeps RX/TX from ever making progress.
+    if (awdlStandaloneEnabled && iwm_awdl_associated_channel() == 0) {
+        ic->ic_flags &= ~(IEEE80211_F_BGSCAN | IEEE80211_F_ASCAN);
+        ic->ic_state = IEEE80211_S_SCAN;
+        wakeupOn(&ic->ic_state);
+        return 0;
+    }
+#endif
+    
     if (sc->sc_flags & IWM_FLAG_BGSCAN) {
         err = iwm_scan_abort(sc);
         if (err) {
