@@ -215,6 +215,12 @@ iwm_awdl_receive(struct iwm_softc *sc, mbuf_t m, unsigned channel, int32_t rssi,
             if (rocFrame && !rocData)
                 return true; // A listen-only or exploratory visit receives actions only.
             ++rx.data;
+            if (frame.length >= 500) {
+                uint64_t ru = 0, rns = 0;
+                clock_get_uptime(&ru);
+                absolutetime_to_nanoseconds(ru, &rns);
+                awdlBigRxUS = rns / 1000;
+            }
             break;
     }
 

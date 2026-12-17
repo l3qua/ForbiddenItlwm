@@ -402,12 +402,14 @@ void ItlIwm::iwm_awdl_publish()
     {
         const uint64_t dbgNow = iwm_awdl_now_us();
         char dbg[160];
-        snprintf(dbg, sizeof(dbg), "flags=0x%x state=%u ready_ms=%lld cand=%u chan=%u blocked_ms=%lld stale_clears=%u",
+        snprintf(dbg, sizeof(dbg), "flags=0x%x state=%u ready_ms=%lld cand=%u chan=%u blocked_ms=%lld stale_clears=%u lastscan_ms=%lld trig=%d",
                  (unsigned)com.sc_flags, (unsigned)com.sc_ic.ic_state,
                  awdlReadyAt ? (long long)((int64_t)(awdlReadyAt - dbgNow) / 1000) : -1LL,
                  awdlCandidateChannel, iwm_awdl_station_channel(),
                  awdlScanBlockedSince ? (long long)((dbgNow - awdlScanBlockedSince) / 1000) : -1LL,
-                 awdlStaleScanClears);
+                 awdlStaleScanClears,
+                 awdlLastScanEndUS ? (long long)((int64_t)(dbgNow - awdlLastScanEndUS) / 1000) : -1LL,
+                 awdlScanTriggerPending ? 1 : 0);
         controller->setProperty("ITLAWDLCoexStandaloneDbg", dbg);
     }
     controller->setProperty("ITLAWDLCoexFaultReason", awdlFaultReason);
@@ -1455,6 +1457,10 @@ void ItlIwm::iwm_awdl_reset()
     awdlStandaloneChannel = 0;
     awdlReadyAt = awdlPublishAt = 0;
     awdlScanBlockedSince = 0;
+    awdlLastScanEndUS = 0;
+    awdlScanTriggerPending = false;
+    awdlScanTriggerAtUS = 0;
+    awdlBigTxUS = awdlBigRxUS = 0;
     if (awdlRocEnabled) {
         awdlRocStarts += awdlRoc.starts;
         awdlRocEnds += awdlRoc.ends;
@@ -1560,6 +1566,44 @@ void ItlIwm::iwm_awdl_tick()
         return;
     const uint64_t now = iwm_awdl_now_us();
     const unsigned associated = iwm_awdl_associated_channel();
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+    // -itlawdlnoap: keep Wi-Fi usable with no network joined. While the
+    // standalone listener is idle, tear it down and let one real firmware scan
+    // run every 20 s so the Mac can discover/join networks; skip the scan while
+    // AirDrop data is moving so transfers are not cut off. While a scan is being
+    // held back, complete pending WCL scan requests right away so macOS does not
+    // sit in "scanning" state for 20 s (that blocks AirDrop).
+    if (awdlStandaloneEnabled && !associated) {
+        const bool holding = awdlLastScanEndUS && now - awdlLastScanEndUS < 20000000ULL;
+        if (holding && awdlScanTriggerPending && now - awdlScanTriggerAtUS > 3000000ULL)
+            awdlScanTriggerPending = false;
+        if (holding && !(com.sc_flags & (IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN)) &&
+            com.sc_ic.ic_wcl_scan_requested && com.sc_ic.ic_state == IEEE80211_S_SCAN &&
+            com.sc_ic.ic_event_handler)
+            (*com.sc_ic.ic_event_handler)(&com.sc_ic, IEEE80211_EVT_SCAN_DONE, NULL);
+        const bool due = !awdlLastScanEndUS || now - awdlLastScanEndUS >= 20000000ULL;
+        if (due && !awdlScanTriggerPending &&
+            !(com.sc_flags & (IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN)) &&
+            (com.sc_ic.ic_state == IEEE80211_S_SCAN || com.sc_ic.ic_state == IEEE80211_S_INIT)) {
+            const bool txActive = awdlBigTxUS && now - awdlBigTxUS < 3000000ULL;
+            const bool rxActive = awdlBigRxUS && now - awdlBigRxUS < 3000000ULL;
+            if (!txActive && !rxActive) {
+                if (awdlBound && awdlStandaloneBound) {
+                    if (!awdlBusy && !awdlBlocked && iwm_awdl_remove() == 0) {
+                        awdlReadyAt = 0;
+                        iwm_awdl_arm(1);
+                    }
+                    return;
+                }
+                awdlLastScanEndUS = 0;
+                awdlScanTriggerPending = true;
+                awdlScanTriggerAtUS = now;
+                com.sc_newstate(&com.sc_ic, IEEE80211_S_SCAN, -1);
+                return;
+            }
+        }
+    }
+#endif
     const unsigned channel = iwm_awdl_station_channel();
     const unsigned home = awdlRocEnabled ? associated : channel;
     uint8_t address[IEEE80211_ADDR_LEN] = {};

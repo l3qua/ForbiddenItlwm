@@ -2431,6 +2431,10 @@ iwm_awdl_tx_submit(struct iwm_softc *sc, mbuf_t packet, const uint8_t *address)
     }
     auto *frameBytes = static_cast<uint8_t *>(mbuf_data(packet));
     const auto kind = ItlAWDL::classifyIwmTx(frameBytes, mbuf_len(packet), address);
+    // Large AWDL data frames mean an AirDrop transfer is actually running;
+    // periodic background sync/keepalive frames must not defer Wi-Fi scans.
+    if (kind == ItlAWDL::IwmTxFrame::UnicastData && mbuf_len(packet) >= 500)
+        awdlBigTxUS = iwmAwdlTxUptimeUS();
     if (awdlBaEnabled && awdlBaAccepted && kind == ItlAWDL::IwmTxFrame::UnicastData &&
         !mbuf_next(packet) && mbuf_len(packet) + 2 <= MCLBYTES) {
         // A-MPDU requires QoS data. The two QoS bytes go right after the three
@@ -4106,6 +4110,15 @@ iwm_endscan(struct iwm_softc *sc)
         return;
     
     sc->sc_flags &= ~(IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN);
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+    if (awdlStandaloneEnabled) {
+        uint64_t abs = 0, ns = 0;
+        clock_get_uptime(&abs);
+        absolutetime_to_nanoseconds(abs, &ns);
+        awdlLastScanEndUS = ns / 1000;
+        awdlScanTriggerPending = false;
+    }
+#endif
     ieee80211_end_scan(&ic->ic_if);
 }
 

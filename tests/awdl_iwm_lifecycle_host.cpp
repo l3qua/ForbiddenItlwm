@@ -206,6 +206,11 @@ public:
     int awdlStandalonePhyResult = 0;
     unsigned awdlStaleScanClears = 0;
     uint64_t awdlScanBlockedSince = 0;
+    uint64_t awdlLastScanEndUS = 0;
+    bool awdlScanTriggerPending = false;
+    uint64_t awdlScanTriggerAtUS = 0;
+    uint64_t awdlBigTxUS = 0, awdlBigRxUS = 0;
+    uint64_t awdlAwSyncHeardUS = 0;
     uint8_t awdlCandidateAddr[IEEE80211_ADDR_LEN] {};
     uint64_t awdlReadyAt = 0, awdlPublishAt = 0;
     int awdlMacResult = 0, awdlBindResult = 0, awdlTxResult = 0, awdlLastError = 0;

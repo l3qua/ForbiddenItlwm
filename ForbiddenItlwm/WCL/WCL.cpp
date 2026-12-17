@@ -436,7 +436,9 @@ IOReturn AirportItlwmSkywalkInterface::startWCLScan(apple80211ScanRequest *reque
         return kIOReturnBadArgument;
     }
     ieee80211com *ic = fHalService->get80211Controller();
-    if (!(ic->ic_if.if_flags & IFF_RUNNING)) {
+    // Unassociated (standalone -itlawdlnoap) has IFF_UP but not IFF_RUNNING;
+    // still allow scans so macOS can discover and join networks.
+    if (!(ic->ic_if.if_flags & IFF_UP)) {
         ++wclScanStats.notReady;
         return kIOReturnNotReady;
     }
@@ -800,7 +802,7 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
         itlWCLTrace('j', 0, kIOReturnSuccess, 1);
         return kIOReturnSuccess;
     }
-    if (!supported || !(ic->ic_if.if_flags & IFF_RUNNING) || joinPending || scanPending) {
+    if (!supported || !(ic->ic_if.if_flags & IFF_UP) || joinPending || scanPending) {
         explicit_bzero(&join, sizeof(join));
         return !supported ? kIOReturnUnsupported : kIOReturnBusy;
     }
