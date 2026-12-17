@@ -3484,6 +3484,18 @@ static void itlAwStartCountRC(IOReturn rc)
     }
 }
 
+#if defined(AIRPORT_WCL) || __IO80211_TARGET == __MAC_13_0
+#define ITL_AW_POST(self, msg, data, len) \
+    itlAwStartCountRC((self)->postMessage((self)->fAWDLInterface, (msg), (data), (len), false))
+#else
+// Sonoma's IO80211FamilyV2 headers expose no IO80211Controller postMessage(interface, ...)
+// overload, so post on the AWDL interface object directly there.
+#define ITL_AW_POST(self, msg, data, len) do { \
+    if ((self)->fAWDLInterface) \
+        static_cast<ItlAWDLInterface *>((self)->fAWDLInterface)->postMessage((msg), (data), (len), false); \
+} while (0)
+#endif
+
 static void itlAwStartFire(OSObject *owner, IOTimerEventSource *sender)
 {
     auto self = OSDynamicCast(AirportItlwm, owner);
@@ -3503,8 +3515,7 @@ static void itlAwStartFire(OSObject *owner, IOTimerEventSource *sender)
     // the peer manager never sees it - "Did not get AW start event" keeps storming.
     uint8_t end[40];
     if (self->fAWDLInterface && itlAwEndBuilder(end, sizeof(end)))
-        itlAwStartCountRC(self->postMessage(self->fAWDLInterface, APPLE80211_M_AWDL_AVAILABILITY_WINDOW_END, end,
-                                            sizeof(end), false));
+        ITL_AW_POST(self, APPLE80211_M_AWDL_AVAILABILITY_WINDOW_END, end, sizeof(end));
     if (self->fAWDLInterface && itlAwStartBuilder(ev, &next)) {
         // D3: IO80211 samples the station's traffic from its AW-start handling (monitorInfraTraffic), so the
         // counts go in right before each AW start and every sample sees its own interval. A 1 s feed against
@@ -3527,15 +3538,13 @@ static void itlAwStartFire(OSObject *owner, IOTimerEventSource *sender)
             }
         }
 #endif
-        itlAwStartCountRC(self->postMessage(self->fAWDLInterface, APPLE80211_M_AWDL_AVAILABILITY_WINDOW_START, ev,
-                                            sizeof(ev), false));
+        ITL_AW_POST(self, APPLE80211_M_AWDL_AVAILABILITY_WINDOW_START, ev, sizeof(ev));
         ++itlAwStartPosted;
         // D5: event 46 when the role changes, as the chip's master and slave events do.
         if (const uint32_t role = itlSyncRole.update(true, itlAWDLAwStartFollowing != 0)) {
             uint8_t payload[16] = {};
             memcpy(payload, &role, sizeof(role));
-            itlAwStartCountRC(self->postMessage(self->fAWDLInterface, 46 /* sync role */, payload, sizeof(payload),
-                                                false));
+            ITL_AW_POST(self, 46 /* sync role */, payload, sizeof(payload));
         }
     } else {
         ++itlAwStartIdle;

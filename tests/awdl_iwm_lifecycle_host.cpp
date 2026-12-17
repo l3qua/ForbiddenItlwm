@@ -120,6 +120,8 @@ public:
     int iwm_awdl_tx_tick(iwm_softc *, unsigned, const uint8_t *) { return issue(TxTick); }
     int iwm_awdl_tx_teardown(iwm_softc *) { return issue(TxTeardown); }
     void iwm_awdl_tx_reset() { events.push_back(TxReset); }
+    int iwm_awdl_ba_request(iwm_softc *) { return 0; }
+    void iwm_awdl_ba_apply(iwm_softc *) {}
 
     int issue(Event event)
     {
@@ -160,6 +162,13 @@ public:
     static constexpr uint32_t listenerMac = 1;
     bool dmaDetaching = false, awdlEnabled = true, awdlTxEnabled, awdlBlocked = false, awdlBusy = false;
     bool awdlMacAdded = false, awdlBound = false;
+    bool awdlStallRecoverEnabled = false;
+    bool awdlBaEnabled = false, awdlBaAccepted = false, awdlBaStaApplied = false;
+    unsigned awdlRecovers = 0;
+    struct {
+        uint64_t lastData = 0;
+    } awdlTx;
+    uint64_t awdlLastCompleteUS = 0;
     bool awdlRocEnabled = false, awdlRocBlocked = false;
     bool awdlRocPlanEnabled = false, awdlRocPlanReady = false;
     bool awdlRocTxEnabled = false;

@@ -28,7 +28,7 @@ program = r'''
 #include <vector>
 
 enum { IWM_TX_RING_COUNT = 256, kIwmAwdlTxQueue = 2, IWM_MONITOR_STA_ID = 2,
-       IWM_MAX_TID_COUNT = 8, IWM_SCD_CFG_DISABLE_QUEUE = 0, IWM_SCD_QUEUE_CFG = 29,
+       IWM_MAX_TID_COUNT = 8, kAwdlBaTid = 7, IWM_SCD_CFG_DISABLE_QUEUE = 0, IWM_SCD_QUEUE_CFG = 29,
        IWM_REMOVE_STA = 25, IWM_TX_STATUS_SUCCESS = 1, IWM_TX_STATUS_DIRECT_DONE = 2,
        IWM_TX_STATUS_MSK = 0xff, Flush = 1, Reset = 3 };
 struct iwm_scd_txq_cfg_cmd { uint8_t scd_queue, enable, sta_id, tid; };
@@ -50,7 +50,7 @@ static uint64_t iwmAwdlTxUptimeUS() { return 101; }
 
 class ItlIwm {
 public:
-    bool awdlBlocked = false, dmaDetaching = false;
+    bool awdlBlocked = false, dmaDetaching = false, awdlBaEnabled = false;
     unsigned awdlEpoch = 1;
     unsigned errorAt = 0, staleAt = 0, blockedAt = 0;
     unsigned freed = 0, resetSlots = 0;
@@ -60,7 +60,9 @@ public:
         int generation = 1;
         uint64_t lastProgress = 0, lastSync = 0, lastData = 0;
         uint32_t lastStatus = 0, noStatus = 0, ok = 0, failed = 0, dataOK = 0, dataFailed = 0;
+        uint32_t aggRuns = 0, aggFrames = 0, aggMax = 0;
     } awdlTx;
+    uint64_t awdlLastCompleteUS = 0;
     int iwm_awdl_tx_teardown(iwm_softc *);
     void iwm_awdl_tx_reset();
     void iwm_awdl_tx_complete(iwm_softc *, iwm_tx_resp *, uint8_t);

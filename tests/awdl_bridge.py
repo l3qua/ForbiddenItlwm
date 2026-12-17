@@ -105,7 +105,7 @@ struct AirportItlwm {
     bool awdlInterfaceTest=true,awdlManagementInputEnabled=true;
     ItlAWDLInterface *fAWDLInterface=nullptr;
     template<typename... T> void setProperty(T...) {}
-    IOReturn buildAWDLSyncProbe(mbuf_t*,uint64_t,uint8_t = 0,uint64_t = 0,uint8_t = 0,
+    IOReturn buildAWDLSyncProbe(mbuf_t*,uint64_t,uint8_t = 0,bool = 0,uint64_t = 0,uint8_t = 0,
                                 uint8_t = 0,const uint8_t* = nullptr);
 };
 '''

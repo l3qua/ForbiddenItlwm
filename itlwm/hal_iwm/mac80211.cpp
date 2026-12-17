@@ -135,6 +135,7 @@ extern IOReturn itlAWDLIwmBuildRocSync(IOEthernetController *, mbuf_t *, uint64_
                                        uint8_t, uint8_t, const uint8_t *);
 extern IOReturn itlAWDLBuildTransmit(IOEthernetController *, mbuf_t *);
 extern bool itlAWDLServiceTransmit(IOEthernetController *);
+#endif
 
 namespace {
 // D11: the firmware never builds A-MPDUs on the monitor injection queue (2).
@@ -158,7 +159,6 @@ uint64_t iwmAwdlTxUptimeUS()
     return ns / 1000;
 }
 }
-#endif
 
 #ifdef IWM_DEBUG
 int iwm_debug = 1;
@@ -1252,6 +1252,7 @@ iwm_rx_tx_ba_notif(struct iwm_softc *sc, struct iwm_rx_packet *pkt, struct iwm_r
     if (iwm_rx_packet_payload_len(pkt) < sizeof(*ba_notif))
         return;
     
+    #if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
     // D11: the AWDL aggregate queue belongs to the monitor station; its BA
     // notifications reclaim the AWDL ring and must not reach the AP station's
     // TID state below.
@@ -1260,6 +1261,7 @@ iwm_rx_tx_ba_notif(struct iwm_softc *sc, struct iwm_rx_packet *pkt, struct iwm_r
         iwm_awdl_ba_notif(sc, ba_notif);
         return;
     }
+#endif
     
     if (ba_notif->sta_id != IWM_STATION_ID ||
         !IEEE80211_ADDR_EQ(in->in_macaddr, ba_notif->sta_addr))
@@ -2848,14 +2850,20 @@ iwm_mac_ctxt_cmd_common(struct iwm_softc *sc, struct iwm_node *in,
     
     if (ic->ic_opmode == IEEE80211_M_MONITOR)
         cmd->mac_type = htole32(IWM_FW_MAC_TYPE_LISTENER);
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
     else if (apMacType && action == IWM_FW_CTXT_ACTION_ADD)
         cmd->mac_type = htole32((uint32_t)apMacType);   /* AP 探针：临时替换类型 */
+#endif
     else if (ic->ic_opmode == IEEE80211_M_STA)
         cmd->mac_type = htole32(IWM_FW_MAC_TYPE_BSS_STA);
     else
         panic("unsupported operating mode %d\n", ic->ic_opmode);
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
     /* AP/GO 探针用独立 TSF（站点占 A），避免两个上下文抢同一个 TSF 资源。 */
     cmd->tsf_id = htole32(apMacType ? IWM_TSF_ID_B : IWM_TSF_ID_A);
+#else
+    cmd->tsf_id = htole32(IWM_TSF_ID_A);
+#endif
     
     IEEE80211_ADDR_COPY(cmd->node_addr, ic->ic_myaddr);
     if (ic->ic_opmode == IEEE80211_M_MONITOR) {
@@ -2864,9 +2872,11 @@ iwm_mac_ctxt_cmd_common(struct iwm_softc *sc, struct iwm_node *in,
     }
     
     IEEE80211_ADDR_COPY(cmd->bssid_addr, in->in_macaddr);
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
     if (apMacType && action == IWM_FW_CTXT_ACTION_ADD)
         /* 探针：AP/IBSS/PIBSS 的 BSSID 都是本机地址 */
         IEEE80211_ADDR_COPY(cmd->bssid_addr, ic->ic_myaddr);
+#endif
     iwm_ack_rates(sc, in, &cck_ack_rates, &ofdm_ack_rates);
     cmd->cck_rates = htole32(cck_ack_rates);
     cmd->ofdm_rates = htole32(ofdm_ack_rates);
@@ -2982,7 +2992,9 @@ iwm_mac_ctxt_cmd(struct iwm_softc *sc, struct iwm_node *in, uint32_t action,
                                     IWM_MAC_FILTER_IN_BEACON |
                                     IWM_MAC_FILTER_IN_PROBE_REQUEST |
                                     IWM_MAC_FILTER_IN_CRC32);
-    } else if (apMacType && action == IWM_FW_CTXT_ACTION_ADD) {
+    }
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+    else if (apMacType && action == IWM_FW_CTXT_ACTION_ADD) {
         /*
          * 探针：GO 按 iwlwifi iwl_mvm_mac_ctxt_cmd_fill_ap() 填 ap 分支；
          * IBSS/PIBSS 的 union 布局不同，保持全零即可。
@@ -3003,7 +3015,9 @@ iwm_mac_ctxt_cmd(struct iwm_softc *sc, struct iwm_node *in, uint32_t action,
             cmd.ap.mcast_qid = htole32(0);
             cmd.ap.beacon_template = htole32(in->in_id);
         }
-    } else if (!assoc || !ni->ni_associd || !ni->ni_dtimperiod)
+    }
+#endif
+    else if (!assoc || !ni->ni_associd || !ni->ni_dtimperiod)
     /*
      * Allow beacons to pass through as long as we are not
      * associated or we do not have dtim period information.
@@ -3125,6 +3139,7 @@ iwm_auth(struct iwm_softc *sc)
     IEEE80211_ADDR_COPY(in->in_macaddr, in->in_ni.ni_macaddr);
     
     err = iwm_mac_ctxt_cmd(sc, in, IWM_FW_CTXT_ACTION_ADD, 0);
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
     if (apMacType) {
         /*
          * v5：只问 GO，不再趟 IBSS。
@@ -3175,6 +3190,7 @@ iwm_auth(struct iwm_softc *sc)
         ctl->setProperty("ITLAWDLAPMacRebuildErr", (uint32_t)err, 32);
         ctl->setProperty("ITLAWDLAPMacDone", (uint32_t)1, 32);
     }
+#endif
     if (err) {
         XYLog("%s: could not add MAC context (error %d)\n",
               DEVNAME(sc), err);

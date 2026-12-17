@@ -1572,6 +1572,7 @@ void ItlIwm::iwm_awdl_tick()
     }
     if (awdlTxEnabled && iwm_awdl_active(&com)) {
         const int baResult = awdlBaEnabled ? iwm_awdl_ba_request(&com) : 0;
+        (void)baResult;
         if (awdlBaEnabled && awdlBaAccepted && !awdlBaStaApplied)
             iwm_awdl_ba_apply(&com);
         const int result = iwm_awdl_tx_tick(&com, com.sc_awdl_channel, com.sc_awdl_addr);
