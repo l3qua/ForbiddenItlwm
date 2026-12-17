@@ -147,6 +147,26 @@ These restore earlier behaviour, for A/B testing only. Leave them off.
 | `-itlawdlcoexawhold`, `-itlawdlcoexbafilterhyst`, `-itlawdlcoexawsync0` | Older experiments. No gain was measured |
 | `-itlawdlnocoexbarefill` | Turns off Block Ack refill (on by default from 0.7.0-alpha.4), so frames reach the firmware only at the driver's next pass, as before |
 
+## iwm (Intel 9xxx) AWDL test flags
+
+The iwm AWDL backend is opt-in and changes nothing unless enabled. Tested on AC 9560 (`-itlawdliwmforce -itlawdliwmtx -itlawstart itlwm_cc=CN`).
+
+| Flag | Effect |
+| --- | --- |
+| `-itlawdliwm` | Add a native-address AWDL listener to the iwm station PHY on allowlisted devices |
+| `-itlawdliwmforce` | Implies `-itlawdliwm`; bypasses the iwm PCI/firmware compatibility allowlist. Unsafe on unknown firmware, but required for AC 9560 (`8086:a370`, sub `8086:0034`) |
+| `-itlawdliwmtx` | Adds the dedicated DQA TX queue for AWDL sync/data frames |
+| `-itlawdliwmawsync` | Learns the peer's availability windows from received AWDL sync frames and defers TX outside them |
+| `-itlawdliwmrate54` | Uses 54 Mbps for AWDL unicast data instead of the conservative default |
+| `-itlawdliwmht` | Allows HT rates for AWDL unicast data (with `-itlawdliwmrate54`) |
+| `-itlawdliwmvo` | Puts AWDL data in the VO access category; EDCA TXOP defaults to 3008 us |
+| `-itlwtxop=N` | Sets the EDCA TXOP in microseconds (1..8160); requires `-itlawdliwmvo` |
+| `-itlawdliwmba` | Sends AWDL data on the aggregation queue (TID 7) and reclaims completions from Block Ack notifications |
+| `-itlawstart` | Posts `APPLE80211_M_AWDL_AVAILABILITY_WINDOW_START`/`END` events from the iwm PeerSchedule clock so IO80211's peer manager sees the AW start |
+| `-itlawdliwmstallrec` | Opt-in TX stall recovery (off by default; enable only to reproduce the 9461 stall path) |
+
+Do not enable `-itlawdliwmrxdata`: the promiscuous data filter coincided with a firmware software error on AC 9461. `-itlawdliwmroc`, `-itlawdliwmroctx`, `-itlawdliwmrocplan`, `-itlawdliwmrocrate24`, `-itlawdliwmrxsample` are the older bounded ROC experiments described in `IWM-AWDL-EXPERIMENT.md`.
+
 ## Diagnostics and upstream flags
 
 Not needed for AirDrop. Listed so you know what they do if you find them in a guide.
