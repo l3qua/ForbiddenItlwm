@@ -23,6 +23,7 @@ bool itlWCLTraceText(char *out, size_t size, uint32_t *version);
 
 #include <Airport/Apple80211.h>
 #include <ItlVentura.hpp>
+#include "AutoUnlockRanging.hpp"
 
 // The WCL builds and Ventura reach the station ioctls another way (WCL, apple80211SkywalkRequest).
 #if defined(AIRPORT_WCL) || defined(ITL_VENTURA)
@@ -367,9 +368,15 @@ public:
     virtual IOReturn setPRIVATE_MAC(apple80211_private_mac_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn setRESET_CHIP(apple80211_reset_command *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn setCRASH(apple80211_crash_command *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
-    virtual IOReturn setRANGING_ENABLE(apple80211_ranging_enable_request_t *) AIRPORT_SKYWALK_OVERRIDE { return noteRanging(3); }
-    virtual IOReturn setRANGING_START(apple80211_ranging_start_request_t *) AIRPORT_SKYWALK_OVERRIDE { return noteRanging(4); }
-    virtual IOReturn setRANGING_AUTHENTICATE(apple80211_ranging_authenticate_request_t *) AIRPORT_SKYWALK_OVERRIDE { return noteRanging(5); }
+    virtual IOReturn setRANGING_ENABLE(apple80211_ranging_enable_request_t *data) AIRPORT_SKYWALK_OVERRIDE {
+        return AutoUnlockRanging::enabled() ? AutoUnlockRanging::handleEnable(instance, data) : noteRanging(3);
+    }
+    virtual IOReturn setRANGING_START(apple80211_ranging_start_request_t *data) AIRPORT_SKYWALK_OVERRIDE {
+        return AutoUnlockRanging::enabled() ? AutoUnlockRanging::handleStart(instance, data) : noteRanging(4);
+    }
+    virtual IOReturn setRANGING_AUTHENTICATE(apple80211_ranging_authenticate_request_t *data) AIRPORT_SKYWALK_OVERRIDE {
+        return AutoUnlockRanging::enabled() ? AutoUnlockRanging::handleAuthenticate(instance, data) : noteRanging(5);
+    }
     virtual IOReturn setTKO_PARAMS(apple80211_tko_params *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn setBTCOEX_PROFILE(apple80211_btcoex_profile *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn setBTCOEX_PROFILE_ACTIVE(apple80211_btcoex_profile_active_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }

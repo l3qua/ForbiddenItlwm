@@ -90,6 +90,7 @@ public:
     bool serviceAWDLTransmit();
     unsigned queuedAWDLTransmit();
     unsigned heldShortAWDLTransmit();
+    IO80211VirtualInterface *awdlRangingInterface() const { return fAWDLInterface; }
     virtual bool init(OSDictionary *properties) override;
     virtual void free() override;
     virtual IOService* probe(IOService* provider, SInt32* score) override;

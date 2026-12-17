@@ -13,6 +13,7 @@
 #endif
 #include <AWDLElection.hpp>
 #include <ItlInfraReport.hpp>
+#include "AutoUnlockRanging.hpp"
 
 // Build marker shown as ItlwmAWDLInterfaceBuild; tools/build.py sets it per macOS target.
 #ifndef ITL_FORBIDDEN_BUILD
@@ -357,6 +358,580 @@ extern void itlSkywalkSetCompanionInterfaceId(IO80211SkywalkInterface *, UInt32)
 IO80211WorkQueue *_fWorkloop;
 IOCommandGate *_fCommandGate;
 
+namespace AutoUnlockRanging {
+struct RssiEntry {
+    uint8_t mac[6];
+    int32_t rssi;
+    uint32_t channel;
+    uint64_t atUS;
+    bool valid;
+};
+
+static constexpr unsigned kRssiTableSize = 16U;
+static constexpr uint64_t kRssiMaxAgeUS = 20000000ULL;   // 20 s
+static constexpr int32_t kDefaultMinRssi = -68;          // ~2.5-3 m indoors
+
+static IOLock *sLock = nullptr;
+static IOService *sOwner = nullptr;
+static bool sRequested = false;
+static bool sRangingActive = false;
+static uint32_t sEnableValue = 0;
+static uint32_t sAuthRole = 0;
+static uint16_t sAuthKeyLen = 0;
+static uint8_t sPeerMac[6] = {};
+static bool sPeerSeen = false;
+static int32_t sMinRssi = kDefaultMinRssi;
+static int32_t sLastPeerRssi = 0;
+static RssiEntry sRssiTable[kRssiTableSize] = {};
+static char sLast[128] = "none";
+static bool sAwWindowPosted = false;
+static IOTimerEventSource *sEmitTimer = nullptr;
+static uint8_t sPendingPeer[6] = {};
+static uint8_t sPendingEmit = 0;   // 0 none, 1 emit event 84, 2 emit event 85
+
+static uint32_t readU32(const void *base, size_t offset)
+{
+    uint32_t value = 0;
+    if (base)
+        memcpy(&value, static_cast<const uint8_t *>(base) + offset, sizeof(value));
+    return value;
+}
+
+static uint16_t readU16(const void *base, size_t offset)
+{
+    uint16_t value = 0;
+    if (base)
+        memcpy(&value, static_cast<const uint8_t *>(base) + offset, sizeof(value));
+    return value;
+}
+
+static void peerSuffix(const uint8_t *mac, char *out)
+{
+    snprintf(out, 10, "..:%02x:%02x", mac[4], mac[5]);
+}
+
+static void publish()
+{
+    if (ml_at_interrupt_context())
+        return;
+    IOLock *lock = sLock;
+    if (!lock)
+        return;
+    char peer[10] = "--";
+    char snapshot[200];
+    char last[sizeof(sLast)];
+    IOService *owner = nullptr;
+    IOLockLock(lock);
+    if (!sRequested || !sOwner) {
+        IOLockUnlock(lock);
+        return;
+    }
+    if (sPeerSeen)
+        peerSuffix(sPeerMac, peer);
+    snprintf(snapshot, sizeof(snapshot),
+             "active=%d enableValue=%u authRole=%u authKeyLen=%u minRssi=%d lastRssi=%d peer %s",
+             int(sRangingActive), sEnableValue, sAuthRole, unsigned(sAuthKeyLen),
+             int(sMinRssi), int(sLastPeerRssi), peer);
+    memcpy(last, sLast, sizeof(last));
+    last[sizeof(last) - 1] = 0;
+    owner = sOwner;
+    owner->retain();
+    IOLockUnlock(lock);
+    owner->setProperty("ItlwmRanging", snapshot);
+    owner->setProperty("ItlwmRangingLast", last);
+    owner->release();
+}
+
+bool enabled()
+{
+#if __IO80211_TARGET == __MAC_26_0
+    return __atomic_load_n(&sRequested, __ATOMIC_ACQUIRE) && itlAWDLBuildVerified();
+#else
+    return false;
+#endif
+}
+
+void init(IOService *owner)
+{
+#if __IO80211_TARGET != __MAC_26_0
+    (void)owner;
+    return;
+#else
+    if (sLock || sOwner || !owner)
+        return;
+    int value = 0;
+    if (!PE_parse_boot_argn("-itlawdlfakeranging", &value, sizeof(value)))
+        return;
+    int minRssi = kDefaultMinRssi;
+    if (PE_parse_boot_argn("itlrange_min_rssi", &minRssi, sizeof(minRssi))) {
+        if (minRssi < -120)
+            minRssi = -120;
+        else if (minRssi > -20)
+            minRssi = -20;
+    }
+    IOLock *lock = IOLockAlloc();
+    if (!lock)
+        return;
+    sLock = lock;
+    sOwner = owner;
+    sMinRssi = int32_t(minRssi);
+    sLastPeerRssi = 0;
+    memset(sRssiTable, 0, sizeof(sRssiTable));
+    __atomic_store_n(&sRequested, true, __ATOMIC_RELEASE);
+    publish();
+#endif
+}
+
+void stop()
+{
+    IOLock *lock = sLock;
+    IOTimerEventSource *timer = nullptr;
+    if (lock) {
+        IOLockLock(lock);
+        __atomic_store_n(&sRequested, false, __ATOMIC_RELEASE);
+        sPendingEmit = 0;
+        memset(sPendingPeer, 0, sizeof(sPendingPeer));
+        timer = sEmitTimer;
+        sEmitTimer = nullptr;
+        sRangingActive = false;
+        sEnableValue = 0;
+        sAuthRole = 0;
+        sAuthKeyLen = 0;
+        sPeerSeen = false;
+        sLastPeerRssi = 0;
+        memset(sPeerMac, 0, sizeof(sPeerMac));
+        memset(sRssiTable, 0, sizeof(sRssiTable));
+        sAwWindowPosted = false;
+        snprintf(sLast, sizeof(sLast), "none");
+        sOwner = nullptr;
+        IOLockUnlock(lock);
+    }
+    if (timer) {
+        timer->cancelTimeout();
+        if (_fWorkloop)
+            _fWorkloop->removeEventSource(timer);
+        OSSafeReleaseNULL(timer);
+    }
+}
+
+void cleanup()
+{
+    stop();
+    if (sLock) {
+        IOLockFree(sLock);
+        sLock = nullptr;
+    }
+}
+
+void notePeerRssi(const uint8_t *mac, int32_t rssi, uint32_t channel)
+{
+    if (!enabled() || !sLock || !mac || rssi >= 0 || rssi < -120)
+        return;
+    const uint64_t now = itlAWDLUptimeUS();
+    IOLockLock(sLock);
+    unsigned slot = 0;
+    bool found = false;
+    uint64_t oldest = UINT64_MAX;
+    for (unsigned i = 0; i < kRssiTableSize; ++i) {
+        if (sRssiTable[i].valid && memcmp(sRssiTable[i].mac, mac, 6) == 0) {
+            slot = i;
+            found = true;
+            break;
+        }
+        if (!sRssiTable[i].valid) {
+            if (oldest != 0) {
+                slot = i;
+                oldest = 0;
+            }
+        } else if (sRssiTable[i].atUS < oldest) {
+            slot = i;
+            oldest = sRssiTable[i].atUS;
+        }
+    }
+    if (!found)
+        memcpy(sRssiTable[slot].mac, mac, 6);
+    sRssiTable[slot].rssi = rssi;
+    sRssiTable[slot].channel = channel;
+    sRssiTable[slot].atUS = now;
+    sRssiTable[slot].valid = true;
+    IOLockUnlock(sLock);
+}
+
+static bool postRangingMessage(IOService *controller, unsigned message, void *payload, unsigned long length)
+{
+    auto *owner = OSDynamicCast(AirportItlwm, controller);
+    if (!owner)
+        return false;
+    IO80211VirtualInterface *awdl = owner->awdlRangingInterface();
+    if (!awdl)
+        return false;
+    awdl->retain();
+#ifdef AIRPORT_WCL
+    auto *target = static_cast<IO80211SkywalkInterface *>(awdl);
+    owner->postMessage(target, message, payload, length, true);
+#else
+    awdl->postMessage(message, payload, length, true);
+#endif
+    awdl->release();
+    return true;
+}
+
+static size_t buildMeasurement(uint8_t *out, size_t capacity, const uint8_t *peer)
+{
+    if (capacity < 0x1c0)
+        return 0;
+    bzero(out, 0x1c0);
+    memcpy(out + 0x1a, peer, 6);
+    uint16_t flags = 0x0050;
+    memcpy(out + 0x1a8, &flags, sizeof(flags));
+    out[0x1b2] = 1;
+    out[0x1b3] = 1;
+    return 0x1c0;
+}
+
+static void emitMeasurement(IOService *controller, const uint8_t *peer)
+{
+    bool allow = false;
+    char suffix[10] = "--";
+    peerSuffix(peer, suffix);
+    const uint64_t now = itlAWDLUptimeUS();
+    IOLock *lock = sLock;
+    if (lock) {
+        IOLockLock(lock);
+        if (sMinRssi <= -120) {
+            allow = true;
+            snprintf(sLast, sizeof(sLast), "emit (gate off) peer %s", suffix);
+        } else {
+            bool matched = false;
+            int32_t matchedRssi = 0;
+            uint32_t matchedCh = 0;
+            bool hasLatest = false;
+            uint64_t latestAt = 0;
+            int32_t latestRssi = 0;
+            uint8_t latestMac[6] = {};
+            for (unsigned i = 0; i < kRssiTableSize; ++i) {
+                const RssiEntry &e = sRssiTable[i];
+                if (!e.valid || now < e.atUS || (now - e.atUS) > kRssiMaxAgeUS)
+                    continue;
+                if (e.atUS >= latestAt) {
+                    latestAt = e.atUS;
+                    latestRssi = e.rssi;
+                    memcpy(latestMac, e.mac, 6);
+                    hasLatest = true;
+                }
+                if (memcmp(e.mac, peer, 6) == 0) {
+                    matched = true;
+                    matchedRssi = e.rssi;
+                    matchedCh = e.channel;
+                }
+            }
+            if (matched) {
+                sLastPeerRssi = matchedRssi;
+                if (matchedRssi >= sMinRssi) {
+                    allow = true;
+                    snprintf(sLast, sizeof(sLast), "emit ok rssi=%d ch=%u >= %d peer %s",
+                             int(matchedRssi), matchedCh, int(sMinRssi), suffix);
+                } else {
+                    snprintf(sLast, sizeof(sLast), "blocked far rssi=%d ch=%u < %d peer %s",
+                             int(matchedRssi), matchedCh, int(sMinRssi), suffix);
+                }
+            } else if (hasLatest) {
+                char latestSuffix[10] = "--";
+                peerSuffix(latestMac, latestSuffix);
+                snprintf(sLast, sizeof(sLast), "blocked no-rssi (min %d) peer %s [latest %s rssi=%d]",
+                         int(sMinRssi), suffix, latestSuffix, int(latestRssi));
+            } else {
+                snprintf(sLast, sizeof(sLast), "blocked no-rssi (min %d) peer %s",
+                         int(sMinRssi), suffix);
+            }
+        }
+        IOLockUnlock(lock);
+    }
+    publish();
+    if (!allow)
+        return;
+    uint8_t payload[0x1c0];
+    size_t length = buildMeasurement(payload, sizeof(payload), peer);
+    postRangingMessage(controller, 85, payload, length);
+    // Match AppleBCMWLANCore::handleRangingEvent: NULL payload on event 85
+    // triggers IO80211RangingManagerExt::_rangingCompleted immediately instead
+    // of waiting for the 5-second session timeout.
+    postRangingMessage(controller, 85, nullptr, 0);
+}
+
+static void emitTimerFired(OSObject *owner, IOTimerEventSource *sender)
+{
+    (void)owner;
+    (void)sender;
+    IOLock *lock = sLock;
+    if (!lock)
+        return;
+    uint8_t state = 0;
+    uint8_t peer[6] = {};
+    IOService *target = nullptr;
+    IOTimerEventSource *timer = nullptr;
+    IOLockLock(lock);
+    if (sRequested && sOwner && sPendingEmit) {
+        state = sPendingEmit;
+        memcpy(peer, sPendingPeer, 6);
+        if (state == 1) {
+            sPendingEmit = 2;
+            if (sEmitTimer) {
+                timer = sEmitTimer;
+                timer->retain();
+            }
+        } else {
+            sPendingEmit = 0;
+        }
+        target = sOwner;
+        target->retain();
+    }
+    IOLockUnlock(lock);
+    if (!target)
+        return;
+    if (state == 1) {
+        uint8_t payload[20] = {};
+        uint32_t type = 1;
+        memcpy(payload, &type, sizeof(type));
+        memcpy(payload + 0x0c, peer, sizeof(peer));
+        postRangingMessage(target, 84, payload, sizeof(payload));
+        if (timer) {
+            bool rearm = false;
+            IOLockLock(lock);
+            rearm = sRequested && sOwner && sPendingEmit == 2;
+            IOLockUnlock(lock);
+            if (rearm)
+                timer->setTimeoutMS(15);
+            timer->release();
+        }
+    } else {
+        emitMeasurement(target, peer);
+    }
+    target->release();
+}
+
+static bool ensureEmitTimer()
+{
+    IOLock *lock = sLock;
+    if (!lock)
+        return false;
+    IOService *owner = nullptr;
+    IOLockLock(lock);
+    if (sEmitTimer) {
+        IOLockUnlock(lock);
+        return true;
+    }
+    if (!sRequested || !sOwner) {
+        IOLockUnlock(lock);
+        return false;
+    }
+    owner = sOwner;
+    owner->retain();
+    IOLockUnlock(lock);
+    if (!_fWorkloop) {
+        owner->release();
+        return false;
+    }
+    IOTimerEventSource *timer = IOTimerEventSource::timerEventSource(owner, emitTimerFired);
+    bool installed = false;
+    if (timer && _fWorkloop->addEventSource(timer) == kIOReturnSuccess) {
+        if (OSCompareAndSwapPtr(nullptr, timer, reinterpret_cast<void * volatile *>(&sEmitTimer)))
+            installed = true;
+        else
+            _fWorkloop->removeEventSource(timer);
+    }
+    if (timer && !installed)
+        timer->release();
+    if (installed) {
+        IOTimerEventSource *toRemove = nullptr;
+        IOLockLock(lock);
+        if (!sRequested || !sOwner) {
+            toRemove = sEmitTimer;
+            sEmitTimer = nullptr;
+            installed = false;
+        }
+        IOLockUnlock(lock);
+        if (toRemove) {
+            toRemove->cancelTimeout();
+            _fWorkloop->removeEventSource(toRemove);
+            toRemove->release();
+        }
+    }
+    owner->release();
+    return installed;
+}
+
+static void scheduleAuthNotifications(const uint8_t *peer)
+{
+    IOLock *lock = sLock;
+    if (!lock)
+        return;
+    IOLockLock(lock);
+    if (!sRequested || !sOwner) {
+        IOLockUnlock(lock);
+        return;
+    }
+    memcpy(sPendingPeer, peer, sizeof(sPendingPeer));
+    sPendingEmit = 1;
+    IOLockUnlock(lock);
+    if (!ensureEmitTimer()) {
+        IOLockLock(lock);
+        if (sPendingEmit == 1 && memcmp(sPendingPeer, peer, sizeof(sPendingPeer)) == 0)
+            sPendingEmit = 0;
+        IOLockUnlock(lock);
+        return;
+    }
+    IOTimerEventSource *timer = nullptr;
+    bool arm = false;
+    IOLockLock(lock);
+    if (sRequested && sOwner && sPendingEmit == 1 && memcmp(sPendingPeer, peer, sizeof(sPendingPeer)) == 0) {
+        timer = sEmitTimer;
+        if (timer)
+            timer->retain();
+        arm = true;
+    }
+    IOLockUnlock(lock);
+    if (timer) {
+        if (arm) {
+            timer->cancelTimeout();
+            timer->setTimeoutMS(15);
+        }
+        timer->release();
+    }
+}
+
+static bool emitAwWindowStart(IOService *controller)
+{
+    uint8_t payload[36] = {};
+    return postRangingMessage(controller, APPLE80211_M_AWDL_AVAILABILITY_WINDOW_START, payload, sizeof(payload));
+}
+
+IOReturn handleEnable(IOService *controller, const void *data)
+{
+    if (!enabled() || !sLock)
+        return kIOReturnUnsupported;
+    if (!data)
+        return kIOReturnInvalid;
+    uint32_t enable = readU32(data, 4);
+    bool postAwStart = false;
+    char suffix[10] = "--";
+    IOLockLock(sLock);
+    sEnableValue = enable;
+    if (enable != 0) {
+        if (!sAwWindowPosted) {
+            sAwWindowPosted = true;
+            postAwStart = true;
+        }
+    } else {
+        sAwWindowPosted = false;
+        sPendingEmit = 0;
+    }
+    if (sPeerSeen)
+        peerSuffix(sPeerMac, suffix);
+    snprintf(sLast, sizeof(sLast), "enable=%u active=%d peer %s",
+             enable, int(sRangingActive), suffix);
+    IOLockUnlock(sLock);
+    if (postAwStart && !emitAwWindowStart(controller)) {
+        IOLockLock(sLock);
+        if (sEnableValue == enable && sAwWindowPosted)
+            sAwWindowPosted = false;
+        IOLockUnlock(sLock);
+    }
+    publish();
+    return kIOReturnSuccess;
+}
+
+IOReturn handleStart(IOService *controller, const void *data)
+{
+    (void)controller;
+    if (!enabled() || !sLock)
+        return kIOReturnUnsupported;
+    if (!data)
+        return kIOReturnInvalid;
+    const uint32_t start = readU32(data, 4);
+    const bool wantActive = start != 0;
+    uint32_t required = 0;
+    uint8_t peer[6] = {};
+    uint8_t channel = 0;
+    uint16_t bandwidth = 0;
+    uint32_t interval = 0;
+    uint16_t count = 0;
+    char suffix[10] = "--";
+    if (wantActive) {
+        required = readU32(data, 0x14);
+        memcpy(peer, static_cast<const uint8_t *>(data) + 0x32, sizeof(peer));
+        peerSuffix(peer, suffix);
+        channel = static_cast<const uint8_t *>(data)[0x38];
+        bandwidth = readU16(data, 0x3a);
+        interval = readU32(data, 0x88) & 0xffff;
+        if (interval == 0)
+            interval = 500;
+        count = readU16(data, 0x8a);
+        if (count == 0)
+            count = 128;
+    }
+    IOLockLock(sLock);
+    if (wantActive == sRangingActive) {
+        snprintf(sLast, sizeof(sLast), "%s refused: already %s",
+                 wantActive ? "start" : "stop", wantActive ? "active" : "inactive");
+        IOLockUnlock(sLock);
+        publish();
+        return kIOReturnBadArgument;
+    }
+    if (wantActive && required == 0) {
+        snprintf(sLast, sizeof(sLast), "start refused: required=0");
+        IOLockUnlock(sLock);
+        publish();
+        return kIOReturnInvalid;
+    }
+    if (wantActive) {
+        memcpy(sPeerMac, peer, sizeof(sPeerMac));
+        sPeerSeen = true;
+        snprintf(sLast, sizeof(sLast), "start chan=%u bw=%u int=%u cnt=%u peer %s",
+                 channel, bandwidth, interval, count, suffix);
+    } else {
+        sPendingEmit = 0;
+        snprintf(sLast, sizeof(sLast), "stop");
+    }
+    sRangingActive = wantActive;
+    IOLockUnlock(sLock);
+    publish();
+    return kIOReturnSuccess;
+}
+
+IOReturn handleAuthenticate(IOService *controller, const void *data)
+{
+    (void)controller;
+    if (!enabled() || !sLock)
+        return kIOReturnUnsupported;
+    if (!data)
+        return kIOReturnInvalid;
+    const uint32_t role = readU32(data, 4);
+    const uint16_t keyLen = readU16(data, 0x70);
+    uint8_t peer[6] = {};
+    memcpy(peer, static_cast<const uint8_t *>(data) + 0x22, sizeof(peer));
+    char suffix[10] = "--";
+    peerSuffix(peer, suffix);
+    IOLockLock(sLock);
+    sAuthRole = role;
+    sAuthKeyLen = keyLen;
+    if (keyLen == 0) {
+        snprintf(sLast, sizeof(sLast), "auth role=%u refused: no key", role);
+        IOLockUnlock(sLock);
+        publish();
+        return kIOReturnInvalid;
+    }
+    memcpy(sPeerMac, peer, sizeof(sPeerMac));
+    sPeerSeen = true;
+    snprintf(sLast, sizeof(sLast), "authRole=%u keyLen=%u peer %s", role, keyLen, suffix);
+    IOLockUnlock(sLock);
+    publish();
+    if (role == 3)
+        scheduleAuthNotifications(peer);
+    return kIOReturnSuccess;
+}
+} // namespace AutoUnlockRanging
+
 #if defined(ITL_AWDL_NATIVE)
 IOReturn ItlAWDLInterface::getAWDL_SYNC_ENABLED(apple80211_awdl_sync_enabled *data)
 {
@@ -677,6 +1252,13 @@ IOReturn ItlAWDLInterface::setMacAddress(ether_addr &address)
     return kIOReturnSuccess;
 }
 #endif
+
+IOReturn ItlAWDLInterface::setP2P_COEX_PROTECTION(apple80211_p2p_coex_protection *)
+{
+    if (!AutoUnlockRanging::enabled())
+        return unsupported("setP2P_COEX_PROTECTION");
+    return kIOReturnSuccess;
+}
 
 IOReturn ItlAWDLInterface::getAWDL_AF_TX_MODE(apple80211_awdl_af_tx_mode *data)
 {
@@ -2710,8 +3292,11 @@ IOReturn AirportItlwm::receiveAWDLActionFrame(mbuf_t packet, size_t frameLength,
     auto *interface = static_cast<ItlAWDLInterface *>(fAWDLInterface);
     interface->retain();
     ++awdlManagementActive;
+    const auto *frameBytes = static_cast<const uint8_t *>(mbuf_data(packet));
+    if (frameLength >= 16)
+        AutoUnlockRanging::notePeerRssi(frameBytes + 10, rssi, channel);
     const auto result = interface->receiveManagementFrame(this,
-        static_cast<const uint8_t *>(mbuf_data(packet)), frameLength, channel, rssi);
+        frameBytes, frameLength, channel, rssi);
     if (result != kIOReturnSuccess)
         setProperty("ItlwmAWDLManagementLastError", static_cast<uint32_t>(result), 32);
     interface->release();
@@ -3184,6 +3769,7 @@ void AirportItlwm::teardownAWDLInterface()
 
 void AirportItlwm::releaseAll()
 {
+    AutoUnlockRanging::stop();
     // First, while the command gate the power calls use still exists.
     unregistPM();
     // The watchdog uses the HAL and the gate, both released below.
@@ -3687,6 +4273,7 @@ bool AirportItlwm::init(OSDictionary *properties)
 {
     XYLog("%s\n", __PRETTY_FUNCTION__);
     bool ret = super::init(properties);
+    AutoUnlockRanging::init(this);
     awdlSyncEnable = true;
     fAWDLInterface = nullptr;
     int awdlBootValue = 0;
@@ -4204,6 +4791,7 @@ void AirportItlwm::stop(IOService *provider)
 void AirportItlwm::free()
 {
     XYLog("%s\n", __PRETTY_FUNCTION__);
+    AutoUnlockRanging::cleanup();
     if (fHalService != NULL) {
         fHalService->release();
         fHalService = NULL;
@@ -4769,6 +5357,10 @@ getCARD_CAPABILITIES(OSObject *object,
     // WCL uses this capability together with the BSS HE IE for PHY reporting.
     if (caps & IEEE80211_C_HE)
         cd->capabilities[17] |= 0x80;
+    if (AutoUnlockRanging::enabled()) {
+        cd->capabilities[7] |= static_cast<uint8_t>(AutoUnlockRanging::kCapsMask);
+        cd->capabilities[4] |= 0x01;
+    }
 #else
     cd->capabilities[2] = 0xFF; // BURST, WME, SHORT_GI_40MHZ, SHORT_GI_20MHZ, WOW, TSN, ?, ?
     cd->capabilities[3] = 0x2B;
