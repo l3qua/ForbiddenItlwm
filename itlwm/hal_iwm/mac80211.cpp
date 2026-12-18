@@ -2210,7 +2210,7 @@ iwm_awdl_tx_setup(struct iwm_softc *sc, uint32_t macIdAndColor)
         return epoch == awdlEpoch && generation == sc->sc_generation && !awdlBlocked && !dmaDetaching;
     };
     auto &ring = sc->txq[kIwmAwdlTxQueue];
-    // -itlawdlnoap: in standalone mode there is no station link (state is not
+    // -itlawdlunassoc: in standalone mode there is no station link (state is not
     // RUN); the listener MAC is the only MAC on the PHY and TX is independent
     // of the BSS station, so the RUN check only applies to the associated path.
     if (!live() || !isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_DQA_SUPPORT) ||
@@ -2431,7 +2431,7 @@ iwm_awdl_tx_submit(struct iwm_softc *sc, mbuf_t packet, const uint8_t *address)
 {
     auto *bss = sc->sc_ic.ic_bss;
     auto &ring = sc->txq[kIwmAwdlTxQueue];
-    // Standalone (-itlawdlnoap) runs without an association, where the default
+    // Standalone (-itlawdlunassoc) runs without an association, where the default
     // node's ni_chan is IEEE80211_CHAN_ANYC; the channel comes from
     // sc_awdl_channel in that case.
     const bool standalone = awdlStandaloneBound;
@@ -3975,7 +3975,7 @@ iwm_newstate_task(void *psc)
         if (nstate == ostate) {
             if (sc->sc_flags & IWM_FLAG_SCANNING) {
 #if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
-                // -itlawdlnoap: a lost scan-complete notification leaves
+                // -itlawdlunassoc: a lost scan-complete notification leaves
                 // IWM_FLAG_SCANNING set and the interface parked in SCAN forever,
                 // so every later WCL scan/join times out and Wi-Fi stops
                 // reconnecting. The AWDL tick that also clears this is blocked
@@ -4049,7 +4049,7 @@ iwm_newstate_task(void *psc)
             if (err)
                 break;
 #if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
-            // -itlawdlnoap: an unassociated interface lives in this SCAN loop and
+            // -itlawdlunassoc: an unassociated interface lives in this SCAN loop and
             // the scan path returns early (before the out: block below), so the
             // AWDL timer would otherwise never be re-armed after iwm_init_hw's
             // stop_device reset cancelled the attach-time arm.
@@ -4062,7 +4062,7 @@ iwm_newstate_task(void *psc)
             
         case IEEE80211_S_AUTH:
 #if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
-            // -itlawdlnoap: while unassociated the standalone listener owns
+            // -itlawdlunassoc: while unassociated the standalone listener owns
             // phyctxt[0] (listener-only MAC + binding). iwm_auth() switches that
             // same PHY context to the AP channel and adds the station MAC; if the
             // listener is still bound here, the two MAC contexts fight over the
@@ -4096,7 +4096,7 @@ out:
             if (nstate == IEEE80211_S_RUN)
                 that->iwm_awdl_arm(250);
             else if (that->awdlStandaloneEnabled && nstate <= IEEE80211_S_SCAN)
-                // -itlawdlnoap: keep the standalone listener ticking while the
+                // -itlawdlunassoc: keep the standalone listener ticking while the
                 // interface is up without a joined network (SCAN/INIT).
                 that->iwm_awdl_arm(250);
 #endif

@@ -962,7 +962,7 @@ iwm_scan(struct iwm_softc *sc)
     int err;
     
 #if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
-    // -itlawdlnoap: with no network joined the PHY has to stay on the standalone
+    // -itlawdlunassoc: with no network joined the PHY has to stay on the standalone
     // AWDL channel so the listener can hear the peer and its own sync frames
     // complete. Report the SCAN transition (iwm_init() waits for it) but hold
     // the firmware scan back while a scan just ran, otherwise it yanks the
@@ -1010,7 +1010,7 @@ iwm_scan(struct iwm_softc *sc)
     if (err && err != 1) {
         XYLog("%s: %d could not initiate scan, err=%d\n", DEVNAME(sc), __LINE__, err);
 #if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
-        // -itlawdlnoap: if the firmware scan request fails before SCANNING is
+        // -itlawdlunassoc: if the firmware scan request fails before SCANNING is
         // ever set, iwm_awdl_tick()'s pending trigger would stay set forever and
         // block every later periodic scan. Record the failure as a completed
         // scan so the tick waits its normal interval and retries.
@@ -1035,7 +1035,7 @@ iwm_scan(struct iwm_softc *sc)
     
     sc->sc_flags |= IWM_FLAG_SCANNING;
 #if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
-    // -itlawdlnoap: remember when this firmware scan started so a lost
+    // -itlawdlunassoc: remember when this firmware scan started so a lost
     // scan-complete notification (leaves IWM_FLAG_SCANNING set forever) can be
     // recovered from iwm_newstate_task instead of waiting for the AWDL tick,
     // which is blocked while IWM_FLAG_SHUTDOWN is set.

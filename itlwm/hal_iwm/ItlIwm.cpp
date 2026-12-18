@@ -27,6 +27,20 @@ static ItlIwm *g_iwmAwdl;
 void itlAWDLBuildersUseIwm(bool);
 #endif
 
+// WCL.cpp: true only on an iwm-attached card started with -itlawdlunassoc (standalone listener
+// with no network joined). iwx cards and default iwm builds return false.
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+bool itlAWDLIwmUnassocEnabled(void)
+{
+    return g_iwmAwdl && g_iwmAwdl->iwmAwdlStandaloneActive();
+}
+#else
+bool itlAWDLIwmUnassocEnabled(void)
+{
+    return false;
+}
+#endif
+
 #define super ItlHalService
 OSDefineMetaClassAndStructors(ItlIwm, ItlHalService)
 
@@ -191,10 +205,9 @@ attach(IOPCIDevice *device)
                 PE_parse_boot_argn("-itlawdliwmstallrec", &argument, sizeof(argument));
             /* No-association listener: with Wi-Fi on but no network joined, bind the
              * AWDL LISTENER MAC alone to the idle station PHY on an allowed AWDL
-             * channel. Distinct name so it cannot be swallowed by the -itlawdlno*
-             * probes (none of them starts with noap). */
+             * channel. Same flag name as iwx's unassociated mode (#186). */
             awdlStandaloneEnabled = awdlEnabled &&
-                PE_parse_boot_argn("-itlawdlnoap", &argument, sizeof(argument));
+                PE_parse_boot_argn("-itlawdlunassoc", &argument, sizeof(argument));
             /* TXOP 突发：-itlwtxop=<微秒> 给 EDCA 填 txop，-itlawdliwmvo 把数据放 VO。
              * PE_parse_boot_argn 对 -itlawdliwm* 这串名字会做前缀吞并，实测
              * 用 -itlawdliwmtxop / -itlawdliwmxtxop 都只能拿回布尔 1；改成
@@ -674,7 +687,7 @@ unsigned ItlIwm::iwm_awdl_associated_channel()
     return station < nitems(com.sc_awdl_nvm_flags) && station == phy ? station : 0;
 }
 
-// -itlawdlnoap: the channel the AWDL listener uses when no network is joined.
+// -itlawdlunassoc: the channel the AWDL listener uses when no network is joined.
 // macOS's own 16-entry AWDL sequence is preferred (it already names 149 or 44
 // where the country allows it); a short fixed list is the fallback.
 unsigned ItlIwm::iwm_awdl_standalone_channel()
@@ -1557,7 +1570,7 @@ int ItlIwm::iwm_awdl_leave()
             if (!result && !that->awdlBlocked) {
                 that->awdlStage = "waiting-for-link";
                 that->iwm_awdl_publish();
-                // With -itlawdlnoap the listener must come straight back on the
+                // With -itlawdlunassoc the listener must come straight back on the
                 // standalone channel after a disconnect (newstate SCAN/INIT).
                 if (that->awdlStandaloneEnabled)
                     that->iwm_awdl_arm(250);
@@ -1574,7 +1587,7 @@ void ItlIwm::iwm_awdl_tick()
     const uint64_t now = iwm_awdl_now_us();
     const unsigned associated = iwm_awdl_associated_channel();
 #if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
-    // -itlawdlnoap: keep Wi-Fi usable with no network joined. While the
+    // -itlawdlunassoc: keep Wi-Fi usable with no network joined. While the
     // standalone listener is idle, tear it down and let one real firmware scan
     // run every 20 s so the Mac can discover/join networks; skip the scan while
     // AirDrop data is moving so transfers are not cut off. While a scan is being

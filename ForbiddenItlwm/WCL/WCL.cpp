@@ -18,6 +18,9 @@
 #include <WCLScanDiag.hpp>
 
 extern IOCommandGate *_fCommandGate;
+// iwm standalone mode (-itlawdlunassoc, ItlIwm.cpp): true only when the iwm backend was
+// attached with the flag, never on iwx or a default iwm build.
+extern bool itlAWDLIwmUnassocEnabled(void);
 
 namespace {
 struct WCLTraceEntry { uint32_t ms; uint32_t id; uint32_t a; uint32_t b; char kind; };
@@ -436,9 +439,11 @@ IOReturn AirportItlwmSkywalkInterface::startWCLScan(apple80211ScanRequest *reque
         return kIOReturnBadArgument;
     }
     ieee80211com *ic = fHalService->get80211Controller();
-    // Unassociated (standalone -itlawdlnoap) has IFF_UP but not IFF_RUNNING;
-    // still allow scans so macOS can discover and join networks.
-    if (!(ic->ic_if.if_flags & IFF_UP)) {
+    // iwm standalone (-itlawdlunassoc) keeps the listener up with no network joined, where the
+    // interface has IFF_UP but not IFF_RUNNING; only then accept scans on IFF_UP alone so macOS
+    // can still discover and join networks. iwx and every other path keep requiring IFF_RUNNING.
+    const uint32_t scanReadyFlags = IFF_RUNNING | (itlAWDLIwmUnassocEnabled() ? IFF_UP : 0);
+    if (!(ic->ic_if.if_flags & scanReadyFlags)) {
         ++wclScanStats.notReady;
         return kIOReturnNotReady;
     }
@@ -802,7 +807,9 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
         itlWCLTrace('j', 0, kIOReturnSuccess, 1);
         return kIOReturnSuccess;
     }
-    if (!supported || !(ic->ic_if.if_flags & IFF_UP) || joinPending || scanPending) {
+    // Same iwm standalone exception as startWCLScan: IFF_UP alone only when -itlawdlunassoc is on.
+    if (!supported || !(ic->ic_if.if_flags & (IFF_RUNNING | (itlAWDLIwmUnassocEnabled() ? IFF_UP : 0))) ||
+        joinPending || scanPending) {
         explicit_bzero(&join, sizeof(join));
         return !supported ? kIOReturnUnsupported : kIOReturnBusy;
     }

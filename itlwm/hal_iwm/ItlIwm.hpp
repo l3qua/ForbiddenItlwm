@@ -513,6 +513,8 @@ public:
     // work loop and need the peer schedule and the synced peer's address.
     ItlAWDL::PeerSchedule &iwmAwSyncSched() { return awdlAwSyncSched; }
     const uint8_t *iwmAwSyncAddr() const { return awdlAwSyncAddr; }
+    // -itlawdlunassoc: WCL.cpp asks whether the standalone listener may run unassociated.
+    bool iwmAwdlStandaloneActive() const { return awdlStandaloneEnabled; }
 #endif
 
 #if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
@@ -551,7 +553,7 @@ private:
     CTimeout *awdlTimer;
     struct task awdlTask;
     bool awdlEnabled, awdlTxEnabled, awdlDataRxPromiscEnabled, awdlBlocked, awdlBusy, awdlMacAdded, awdlBound;
-    // -itlawdlnoap: with Wi-Fi on but no network joined, keep the AWDL listener
+    // -itlawdlunassoc: with Wi-Fi on but no network joined, keep the AWDL listener
     // bound to the idle station PHY on an allowed AWDL channel (standalone, no
     // station MAC in the binding) so AirDrop does not need an association.
     bool awdlStandaloneEnabled = false;
