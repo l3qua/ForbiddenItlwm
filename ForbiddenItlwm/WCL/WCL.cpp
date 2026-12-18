@@ -926,8 +926,13 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
     bzero(wclBeaconInfo, sizeof(wclBeaconInfo));
     disassocIsVoluntary = false;
     joinTimer->setTimeoutMS(30000);
+    // iwm standalone (-itlawdlunassoc) parks an unassociated interface in SCAN with no
+    // firmware scan running (iwm_scan() holds it), so treat that as idle too and kick
+    // iwm_scan() immediately; it sees ic_wcl_join_requested and runs a real scan whose
+    // end_scan() completes the join, instead of waiting for the next 20 s periodic scan.
     const bool scanIdle = ic->ic_state == IEEE80211_S_SCAN &&
-        ic->ic_awdl_unassoc_idle_scan && !ic->ic_wcl_scan_in_progress;
+        (ic->ic_awdl_unassoc_idle_scan || itlAWDLIwmUnassocEnabled()) &&
+        !ic->ic_wcl_scan_in_progress;
     if ((ic->ic_state != IEEE80211_S_SCAN || scanIdle) && ic->ic_newstate(ic, IEEE80211_S_SCAN, -1)) {
         joinPending = false;
         joinTimer->cancelTimeout();

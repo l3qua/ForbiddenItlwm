@@ -968,9 +968,12 @@ iwm_scan(struct iwm_softc *sc)
     // the firmware scan back while a scan just ran, otherwise it yanks the
     // radio off 149 every ~3 s and keeps RX/TX from ever making progress.
     // iwm_awdl_tick() lets a real scan through every 20 s while the listener is
-    // idle, so Wi-Fi can still discover networks.
+    // idle, so Wi-Fi can still discover networks. A WCL join request bypasses the
+    // hold: the join is completed by ieee80211_end_scan() from a real scan, so a
+    // synthetic ScanDone leaves it waiting for the next periodic scan and it
+    // times out at airportd's 10 s join timer.
     if (awdlStandaloneEnabled && iwm_awdl_associated_channel() == 0 &&
-        awdlLastScanEndUS && !awdlRealScanRequested) {
+        awdlLastScanEndUS && !awdlRealScanRequested && !ic->ic_wcl_join_requested) {
         uint64_t abs = 0, ns = 0;
         clock_get_uptime(&abs);
         absolutetime_to_nanoseconds(abs, &ns);
