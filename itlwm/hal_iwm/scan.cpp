@@ -1009,6 +1009,20 @@ iwm_scan(struct iwm_softc *sc)
         err = iwm_lmac_scan(sc, 0);
     if (err && err != 1) {
         XYLog("%s: %d could not initiate scan, err=%d\n", DEVNAME(sc), __LINE__, err);
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+        // -itlawdlnoap: if the firmware scan request fails before SCANNING is
+        // ever set, iwm_awdl_tick()'s pending trigger would stay set forever and
+        // block every later periodic scan. Record the failure as a completed
+        // scan so the tick waits its normal interval and retries.
+        if (awdlStandaloneEnabled && iwm_awdl_associated_channel() == 0) {
+            uint64_t abs = 0, ns = 0;
+            clock_get_uptime(&abs);
+            absolutetime_to_nanoseconds(abs, &ns);
+            awdlLastScanEndUS = ns / 1000;
+            awdlScanTriggerPending = false;
+            awdlRealScanRequested = false;
+        }
+#endif
         return err;
     }
     

@@ -1582,7 +1582,11 @@ void ItlIwm::iwm_awdl_tick()
     // sit in "scanning" state for 20 s (that blocks AirDrop).
     if (awdlStandaloneEnabled && !associated) {
         const bool holding = awdlLastScanEndUS && now - awdlLastScanEndUS < 20000000ULL;
-        if (holding && awdlScanTriggerPending && now - awdlScanTriggerAtUS > 3000000ULL)
+        // A scan that never completes (lost SCAN_COMPLETE or iwm_umac_scan()
+        // failing before SCANNING is set) must not wedge the trigger flag: once
+        // held the trigger drops it regardless of `holding`, otherwise `due`
+        // stays blocked by a stale pending flag forever and Wi-Fi never scans.
+        if (awdlScanTriggerPending && now - awdlScanTriggerAtUS > 8000000ULL)
             awdlScanTriggerPending = false;
         if (holding && !(com.sc_flags & (IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN)) &&
             com.sc_ic.ic_wcl_scan_requested && com.sc_ic.ic_state == IEEE80211_S_SCAN &&
