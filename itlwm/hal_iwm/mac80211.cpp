@@ -1652,6 +1652,19 @@ iwm_rx_bmiss(struct iwm_softc *sc, struct iwm_rx_packet *pkt,
     if ((ic->ic_opmode != IEEE80211_M_STA) ||
         (ic->ic_state != IEEE80211_S_RUN))
         return;
+    /*
+     * A firmware scan - in particular the background scan WCL asks for while
+     * associated (every macOS scan request) - keeps the radio off the serving
+     * channel for seconds, so missed beacons are expected and say nothing
+     * about the AP. The liveness probe below arms net80211's ic_mgt_timer, and
+     * if no probe response arrives within IEEE80211_TRANS_WAIT the watchdog
+     * forces RUN -> SCAN: the driver deauthenticates, the link goes down and
+     * airportd tears the association apart. That was the "Wi-Fi disconnects
+     * whenever Clash Verge is toggled" report (the toggle makes WiFiAgent ask
+     * for a live scan).
+     */
+    if (sc->sc_flags & (IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN))
+        return;
     
     //        bus_dmamap_sync(sc->sc_dmat, data->map, sizeof(*pkt),
     //            sizeof(*mbn), BUS_DMASYNC_POSTREAD);
