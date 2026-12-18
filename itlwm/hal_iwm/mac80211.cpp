@@ -4048,6 +4048,20 @@ iwm_newstate_task(void *psc)
             return;
             
         case IEEE80211_S_AUTH:
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+            // -itlawdlnoap: while unassociated the standalone listener owns
+            // phyctxt[0] (listener-only MAC + binding). iwm_auth() switches that
+            // same PHY context to the AP channel and adds the station MAC; if the
+            // listener is still bound here, the two MAC contexts fight over the
+            // PHY and the auth/assoc exchange can miss frames until airportd's
+            // 10 s join timeout aborts it. Tear the listener down first so the
+            // join starts from a clean PHY.
+            if (that->awdlStandaloneEnabled && that->awdlStandaloneBound) {
+                const int rm = that->iwm_awdl_remove();
+                if (rm && rm != EBUSY)
+                    XYLog("%s: standalone teardown before auth: %d\n", DEVNAME(sc), rm);
+            }
+#endif
             err = that->iwm_auth(sc);
             break;
             
