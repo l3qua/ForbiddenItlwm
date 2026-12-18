@@ -93,6 +93,9 @@ attach(IOPCIDevice *device)
 #if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
     // The -itlawstart timer in AirportItlwmV2.cpp builds AW start/end payloads here.
     itlAWDLBuildersUseIwm(true);
+    // D7: the iPad's sync cadence is several seconds; 8 s keeps fresh() true at arrival so the
+    // phase follows smoothly instead of re-anchoring on every frame (iwx keeps 2 s).
+    ItlAWDL::peerScheduleStaleUS() = 8000000;
 #endif
 #if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
     awdlRxSampleEnabled = false;

@@ -45,6 +45,7 @@ public:
     } frameTemplate;
     IOReturn copyFrameConfiguration(FrameConfiguration*);
 };
+static bool itlAWDLIwmActive() { return false; }   // the snapshot path's iwm-only diagnostics are off
 '''
 program += body
 program += r'''

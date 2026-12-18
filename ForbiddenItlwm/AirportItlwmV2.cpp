@@ -263,6 +263,13 @@ void itlAWDLBuildersUseIwm(bool use)
     itlAwStartBuilder = use ? itlAWDLAwStartIwm : itlAWDLAwStart;
     itlAwEndBuilder = use ? itlAWDLAwEndIwm : itlAWDLAwEnd;
 }
+// True once the iwm backend registered its AW builders (ItlIwm.cpp attach). The changes made in
+// this shared file for iwm (posting AW events through the controller, the copyFrameConfiguration
+// diagnostic properties) are gated on it, so iwx and every default path stay exactly as before.
+static bool itlAWDLIwmActive()
+{
+    return itlAwStartBuilder == itlAWDLAwStartIwm;
+}
 static int itlAwStartState;   // 0 not read yet, 1 off, 2 on
 static IOTimerEventSource *itlAwStartTimer;
 static uint32_t itlAwStartPosted, itlAwStartIdle, itlAwStartWatch;
@@ -1258,14 +1265,17 @@ IOReturn ItlAWDLInterface::setAWDL_SYNC_FRAME_TEMPLATE(apple80211_awdl_sync_fram
 IOReturn ItlAWDLInterface::copyFrameConfiguration(FrameConfiguration *output)
 {
     if (!output) return kIOReturnBadArgument;
-    const bool started = nativeStarted;
-    const bool hasLock = configurationLock != nullptr;
-    setProperty("ItlwmAWDLConfigSnapshotNativeStarted", started);
-    setProperty("ItlwmAWDLConfigSnapshotHasLock", hasLock);
-    if (!hasLock || !started) {
-        setProperty("ItlwmAWDLConfigSnapshotTemplateLength", uint32_t(0), 32);
-        setProperty("ItlwmAWDLConfigSnapshotParamsResult", uint32_t(kIOReturnNotReady), 32);
-        setProperty("ItlwmAWDLConfigSnapshotCopyResult", uint32_t(kIOReturnNotReady), 32);
+    // iwm diagnostics only: counted on every frame configuration snapshot macOS asks for while
+    // bringing AWDL up; iwx keeps the upstream path with no per-frame properties.
+    const bool iwmDiag = itlAWDLIwmActive();
+    if (!configurationLock || !nativeStarted) {
+        if (iwmDiag) {
+            setProperty("ItlwmAWDLConfigSnapshotNativeStarted", nativeStarted);
+            setProperty("ItlwmAWDLConfigSnapshotHasLock", configurationLock != nullptr);
+            setProperty("ItlwmAWDLConfigSnapshotTemplateLength", uint32_t(0), 32);
+            setProperty("ItlwmAWDLConfigSnapshotParamsResult", uint32_t(kIOReturnNotReady), 32);
+            setProperty("ItlwmAWDLConfigSnapshotCopyResult", uint32_t(kIOReturnNotReady), 32);
+        }
         return kIOReturnNotReady;
     }
     IOLockLock(configurationLock);
@@ -1274,9 +1284,13 @@ IOReturn ItlAWDLInterface::copyFrameConfiguration(FrameConfiguration *output)
     const size_t length = frameTemplate.size();
     if ((status != kIOReturnSuccess && status != kIOReturnNotReady) || !length) {
         IOLockUnlock(configurationLock);
-        setProperty("ItlwmAWDLConfigSnapshotTemplateLength", uint32_t(length), 32);
-        setProperty("ItlwmAWDLConfigSnapshotParamsResult", uint32_t(status), 32);
-        setProperty("ItlwmAWDLConfigSnapshotCopyResult", uint32_t(kIOReturnNotReady), 32);
+        if (iwmDiag) {
+            setProperty("ItlwmAWDLConfigSnapshotNativeStarted", true);
+            setProperty("ItlwmAWDLConfigSnapshotHasLock", true);
+            setProperty("ItlwmAWDLConfigSnapshotTemplateLength", uint32_t(length), 32);
+            setProperty("ItlwmAWDLConfigSnapshotParamsResult", uint32_t(status), 32);
+            setProperty("ItlwmAWDLConfigSnapshotCopyResult", uint32_t(kIOReturnNotReady), 32);
+        }
         return kIOReturnNotReady;
     }
     // Both template replacement and requested settings use this same lock.
@@ -1289,9 +1303,13 @@ IOReturn ItlAWDLInterface::copyFrameConfiguration(FrameConfiguration *output)
         output->templateLength = length;
     }
     IOLockUnlock(configurationLock);
-    setProperty("ItlwmAWDLConfigSnapshotTemplateLength", uint32_t(length), 32);
-    setProperty("ItlwmAWDLConfigSnapshotParamsResult", uint32_t(status), 32);
-    setProperty("ItlwmAWDLConfigSnapshotCopyResult", uint32_t(result), 32);
+    if (iwmDiag) {
+        setProperty("ItlwmAWDLConfigSnapshotNativeStarted", true);
+        setProperty("ItlwmAWDLConfigSnapshotHasLock", true);
+        setProperty("ItlwmAWDLConfigSnapshotTemplateLength", uint32_t(length), 32);
+        setProperty("ItlwmAWDLConfigSnapshotParamsResult", uint32_t(status), 32);
+        setProperty("ItlwmAWDLConfigSnapshotCopyResult", uint32_t(result), 32);
+    }
     return result;
 }
 
@@ -3226,7 +3244,7 @@ IOReturn itlAWDLIwmBuildSyncProbe(IOEthernetController *owner, mbuf_t *packet, u
     auto *controller = OSDynamicCast(AirportItlwm, owner);
     if (!controller || !ItlAWDL::iwmSharedScheduleChannel(channel))
         return kIOReturnBadArgument;
-    return controller->buildAWDLSyncProbe(packet, nowUS, channel);
+    return controller->buildAWDLSyncProbe(packet, nowUS, channel, false, 0, 0, 0, nullptr);
 }
 
 IOReturn itlAWDLIwmBuildRocSync(IOEthernetController *owner, mbuf_t *packet, uint64_t nowUS,
@@ -3485,8 +3503,15 @@ static void itlAwStartCountRC(IOReturn rc)
 }
 
 #if defined(AIRPORT_WCL) || __IO80211_TARGET == __MAC_13_0
-#define ITL_AW_POST(self, msg, data, len) \
-    itlAwStartCountRC((self)->postMessage((self)->fAWDLInterface, (msg), (data), (len), false))
+// Only iwm routes the AW events through the controller: its builder runs on the driver's own
+// work loop and the kernel's peer manager only hears the controller-level postMessage (this is
+// what fixes "Did not get AW start event" on 9560). iwx stays on the interface's own postMessage.
+#define ITL_AW_POST(self, msg, data, len) do { \
+    if (itlAWDLIwmActive()) \
+        itlAwStartCountRC((self)->postMessage((self)->fAWDLInterface, (msg), (data), (len), false)); \
+    else if ((self)->fAWDLInterface) \
+        static_cast<ItlAWDLInterface *>((self)->fAWDLInterface)->postMessage((msg), (data), (len), false); \
+} while (0)
 #else
 // Sonoma's IO80211FamilyV2 headers expose no IO80211Controller postMessage(interface, ...)
 // overload, so post on the AWDL interface object directly there.
