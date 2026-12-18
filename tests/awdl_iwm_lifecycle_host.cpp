@@ -207,8 +207,10 @@ public:
     unsigned awdlStaleScanClears = 0;
     uint64_t awdlScanBlockedSince = 0;
     uint64_t awdlLastScanEndUS = 0;
+    uint64_t awdlScanHeldUS = 0;
     bool awdlScanTriggerPending = false;
     uint64_t awdlScanTriggerAtUS = 0;
+    bool awdlRealScanRequested = false;
     uint64_t awdlBigTxUS = 0, awdlBigRxUS = 0;
     uint64_t awdlAwSyncHeardUS = 0;
     uint8_t awdlCandidateAddr[IEEE80211_ADDR_LEN] {};

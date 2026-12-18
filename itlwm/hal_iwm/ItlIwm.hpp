@@ -641,8 +641,13 @@ private:
     unsigned awdlStaleScanClears = 0;
     uint64_t awdlScanBlockedSince = 0;
     uint64_t awdlLastScanEndUS = 0;
+    uint64_t awdlScanHeldUS = 0;
     bool awdlScanTriggerPending = false;
     uint64_t awdlScanTriggerAtUS = 0;
+    // Set by iwm_awdl_tick() when it explicitly wants a real firmware scan; it
+    // overrides the iwm_scan() hold-back so the periodic Wi-Fi discovery scan
+    // still runs even though the last scan was recent.
+    bool awdlRealScanRequested = false;
     // Stall recovery rebuilds the context when completions go quiet. l3qua reports
     // that it breaks AirDrop on the AC 9461 and that disabling it restores transfers,
     // so it is off by default and enabled only by -itlawdliwmstallrec.

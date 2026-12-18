@@ -1457,9 +1457,16 @@ void ItlIwm::iwm_awdl_reset()
     awdlStandaloneChannel = 0;
     awdlReadyAt = awdlPublishAt = 0;
     awdlScanBlockedSince = 0;
-    awdlLastScanEndUS = 0;
+    // Keep awdlLastScanEndUS across a reset: iwm_init() begins a scan right
+    // after iwm_init_hw()'s stop_device reset, and with the timestamp gone that
+    // scan is a real firmware scan, which is exactly the one that can wedge with
+    // a lost scan-complete while the standalone listener is being torn down.
+    // Preserving the last end time makes iwm_scan() hold that init scan back and
+    // report a synthetic SCAN_DONE instead.
+    awdlScanHeldUS = 0;
     awdlScanTriggerPending = false;
     awdlScanTriggerAtUS = 0;
+    awdlRealScanRequested = false;
     awdlBigTxUS = awdlBigRxUS = 0;
     if (awdlRocEnabled) {
         awdlRocStarts += awdlRoc.starts;
@@ -1595,7 +1602,7 @@ void ItlIwm::iwm_awdl_tick()
                     }
                     return;
                 }
-                awdlLastScanEndUS = 0;
+                awdlRealScanRequested = true;
                 awdlScanTriggerPending = true;
                 awdlScanTriggerAtUS = now;
                 com.sc_newstate(&com.sc_ic, IEEE80211_S_SCAN, -1);

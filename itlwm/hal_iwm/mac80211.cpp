@@ -3961,6 +3961,33 @@ iwm_newstate_task(void *psc)
     if (ostate == IEEE80211_S_SCAN) {
         if (nstate == ostate) {
             if (sc->sc_flags & IWM_FLAG_SCANNING) {
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+                // -itlawdlnoap: a lost scan-complete notification leaves
+                // IWM_FLAG_SCANNING set and the interface parked in SCAN forever,
+                // so every later WCL scan/join times out and Wi-Fi stops
+                // reconnecting. The AWDL tick that also clears this is blocked
+                // while IWM_FLAG_SHUTDOWN is set, so recover here instead once
+                // the scan has been held for 8 s.
+                if (that->awdlStandaloneEnabled && that->awdlScanHeldUS &&
+                    !that->iwm_awdl_associated_channel()) {
+                    uint64_t abs = 0, ns = 0;
+                    clock_get_uptime(&abs);
+                    absolutetime_to_nanoseconds(abs, &ns);
+                    const uint64_t now = ns / 1000;
+                    if (now - that->awdlScanHeldUS > 8000000ULL) {
+                        sc->sc_flags &= ~(IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN);
+                        that->awdlScanHeldUS = 0;
+                        // Mark the scan as "ended" so the standalone scan trigger
+                        // waits its normal 20 s before tearing the listener down
+                        // again, instead of wedging on a lost completion forever.
+                        that->awdlLastScanEndUS = now;
+                        that->awdlScanTriggerPending = false;
+                        that->awdlRealScanRequested = false;
+                        ++that->awdlStaleScanClears;
+                        goto next_scan;
+                    }
+                }
+#endif
                 //                    refcnt_rele_wake(&sc->task_refs);
                 splx(s);
                 return;
@@ -4111,6 +4138,8 @@ iwm_endscan(struct iwm_softc *sc)
     
     sc->sc_flags &= ~(IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN);
 #if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+    awdlScanHeldUS = 0;
+    awdlRealScanRequested = false;
     if (awdlStandaloneEnabled) {
         uint64_t abs = 0, ns = 0;
         clock_get_uptime(&abs);
@@ -4659,6 +4688,9 @@ iwm_stop(struct _ifnet *ifp)
     IEEE80211_ADDR_COPY(in->in_macaddr, etheranyaddr);
     
     sc->sc_flags &= ~(IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN);
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+    awdlScanHeldUS = 0;
+#endif
     sc->sc_flags &= ~IWM_FLAG_MAC_ACTIVE;
     sc->sc_flags &= ~IWM_FLAG_BINDING_ACTIVE;
     sc->sc_flags &= ~IWM_FLAG_STA_ACTIVE;

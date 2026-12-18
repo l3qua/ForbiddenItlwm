@@ -970,7 +970,7 @@ iwm_scan(struct iwm_softc *sc)
     // iwm_awdl_tick() lets a real scan through every 20 s while the listener is
     // idle, so Wi-Fi can still discover networks.
     if (awdlStandaloneEnabled && iwm_awdl_associated_channel() == 0 &&
-        awdlLastScanEndUS) {
+        awdlLastScanEndUS && !awdlRealScanRequested) {
         uint64_t abs = 0, ns = 0;
         clock_get_uptime(&abs);
         absolutetime_to_nanoseconds(abs, &ns);
@@ -1020,6 +1020,19 @@ iwm_scan(struct iwm_softc *sc)
         ieee80211_setmode(ic, IEEE80211_MODE_AUTO);
     
     sc->sc_flags |= IWM_FLAG_SCANNING;
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+    // -itlawdlnoap: remember when this firmware scan started so a lost
+    // scan-complete notification (leaves IWM_FLAG_SCANNING set forever) can be
+    // recovered from iwm_newstate_task instead of waiting for the AWDL tick,
+    // which is blocked while IWM_FLAG_SHUTDOWN is set.
+    if (awdlStandaloneEnabled && iwm_awdl_associated_channel() == 0) {
+        uint64_t abs = 0, ns = 0;
+        clock_get_uptime(&abs);
+        absolutetime_to_nanoseconds(abs, &ns);
+        awdlScanHeldUS = ns / 1000;
+        awdlRealScanRequested = false;
+    }
+#endif
     if (ifp->if_flags & IFF_DEBUG)
         XYLog("%s: %s -> %s\n", ifp->if_xname,
               ieee80211_state_name[ic->ic_state],
