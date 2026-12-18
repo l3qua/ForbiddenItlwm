@@ -1613,7 +1613,11 @@ void ItlIwm::iwm_awdl_tick()
                 awdlRealScanRequested = true;
                 awdlScanTriggerPending = true;
                 awdlScanTriggerAtUS = now;
-                com.sc_newstate(&com.sc_ic, IEEE80211_S_SCAN, -1);
+                // Drivers override ic->ic_newstate with iwm_newstate(), which
+                // schedules newstate_task -> iwm_scan() and starts the real
+                // firmware scan. sc_newstate is net80211's bookkeeping only and
+                // never starts a scan (SCAN->SCAN just sends a probe request).
+                com.sc_ic.ic_newstate(&com.sc_ic, IEEE80211_S_SCAN, -1);
                 // The ~3 s firmware scan runs asynchronously. Keep ticking so the
                 // listener is rebuilt (and debug state keeps publishing) when the
                 // scan completes; without this the tick dies here forever and the
