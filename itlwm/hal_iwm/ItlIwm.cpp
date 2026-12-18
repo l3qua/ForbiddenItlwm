@@ -1599,6 +1599,10 @@ void ItlIwm::iwm_awdl_tick()
                     if (!awdlBusy && !awdlBlocked && iwm_awdl_remove() == 0) {
                         awdlReadyAt = 0;
                         iwm_awdl_arm(1);
+                    } else {
+                        // teardown is busy/failed: keep the tick alive so the
+                        // next pass can retry instead of silently stopping.
+                        iwm_awdl_arm(250);
                     }
                     return;
                 }
@@ -1606,6 +1610,11 @@ void ItlIwm::iwm_awdl_tick()
                 awdlScanTriggerPending = true;
                 awdlScanTriggerAtUS = now;
                 com.sc_newstate(&com.sc_ic, IEEE80211_S_SCAN, -1);
+                // The ~3 s firmware scan runs asynchronously. Keep ticking so the
+                // listener is rebuilt (and debug state keeps publishing) when the
+                // scan completes; without this the tick dies here forever and the
+                // standalone listener never comes back after its first scan.
+                iwm_awdl_arm(250);
                 return;
             }
         }
