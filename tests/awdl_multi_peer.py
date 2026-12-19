@@ -107,7 +107,7 @@ static uint32_t awdlPeerTxQueues, awdlPeerGateHolds, awdlPeerGateForced, awdlPee
 static bool awdlCoexBaPeerPauseEnabled = true, awdlCoexMovePending, awdlCoexTxHalted, awdlCoexGate = true;
 static bool awdlCoexRtGate;
 static volatile uint64_t awdlCoexLlwUntilUS;
-static uint32_t awdlCoexRtGateBypass, awdlTlcSlot0Rate;
+static uint32_t awdlCoexRtGateBypass;
 // Step 2b (-itlschedsecondtx) is off here: no peer is ever on a visited second channel.
 static uint32_t awdlSchedSecondPeerHere;
 static bool awdlSchedSecondPeerThere(ieee80211com *, const ItlAWDL::PeerSchedule &, uint64_t) { return false; }

@@ -18,7 +18,8 @@
 # sy sync frames sent on the listener's channel, syp of those while the peer's own schedule had it there, ka of
 # those keepalives sent outside a radio session (see -itlschedkeepalive), a149 our frames on the listener's channel
 # completed OK, a6 our channel-6 frames completed OK, r80 unicast data heard at 80 MHz, tlc the firmware's
-# rate-control updates for the peer; tw and tr the width (MHz) and rate (streams*100+MCS) the firmware last picked.
+# rate-control update notices for the peer; tw and tr the width (MHz) and rate (streams*100+MCS) of the second's last
+# block-ack report, 0 without one (up to 0.8.0-alpha.1 they came from those notices and could be out of date).
 # Then states at the sample: st block-ack TX state, q frames on the listener's queue, aq frames on the
 # aggregation queue, pl slots of macOS's 16-slot plan on the listener's channel, v macOS's plan version, p 1 while
 # the peer's station is added.

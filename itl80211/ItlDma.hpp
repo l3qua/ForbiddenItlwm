@@ -35,6 +35,7 @@ public:
     void retire(ItlDmaBuffer &buffer);
     void deferRecycling();
     void reclaim();
+    uint32_t freeBytes();
     void publishStats();
     void destroy();
 

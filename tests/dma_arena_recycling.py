@@ -47,6 +47,7 @@ methods = "\n".join([
     extract_fn(dma_cpp, "void ItlDmaArena::retire("),
     extract_fn(dma_cpp, "void ItlDmaArena::deferRecycling("),
     extract_fn(dma_cpp, "void ItlDmaArena::reclaim("),
+    extract_fn(dma_cpp, "uint32_t ItlDmaArena::freeBytes("),
     extract_fn(dma_cpp, "void ItlDmaArena::publishStats("),
 ])
 
@@ -58,6 +59,7 @@ program = r"""
 #include <map>
 #include <string>
 #include <vector>
+#include <BssAmsdu.hpp>
 
 static int dmaLogCount = 0;
 #define DMA_LOG(...) do { ++dmaLogCount; } while (0)
@@ -99,6 +101,7 @@ public:
     void retire(ItlDmaBuffer &buffer);
     void deferRecycling();
     void reclaim();
+    uint32_t freeBytes();
     void publishStats();
 
     enum : uint32_t {
@@ -223,6 +226,36 @@ int main() {
         arena.deallocate(blk);
     assert(arena.usedPages == 0);
 
+    // 6. -itlwmamsdutx (#152): from the 14 MB in use measured on hardware, all eight Wi-Fi TIDs get a queue by the
+    //    production budget rule and four AWDL queues still fit; with 12 KB buffers for every TID they don't.
+    const uint32_t failuresBefore = arena.failures;
+    for (int budgeted = 1; budgeted >= 0; --budgeted) {
+        std::vector<ItlDmaBuffer> held;
+        bool ok = true;
+        unsigned bigQueues = 0;
+        auto take = [&](uint32_t size, uint32_t align) {
+            ItlDmaBuffer b{};
+            if (arena.allocate(size, align, b)) held.push_back(b);
+            else ok = false;
+        };
+        auto queue = [&](uint32_t mapSize) {
+            take(65536, 256); take(4096, 1); take(98304, 64);
+            for (int i = 0; i < 256; ++i) take(mapSize, 4096);
+        };
+        for (int i = 0; i < 14; ++i) take(ItlDmaArena::BlockSize, 4096);
+        assert(arena.freeBytes() == 18U * 1024U * 1024U);
+        for (int tid = 0; tid < 8; ++tid) {
+            const bool big = !budgeted || ItlBssAmsdu::bigMapsFit(arena.freeBytes(), 256);
+            bigQueues += big;
+            queue(big ? uint32_t(ItlBssAmsdu::kBaMapSize) : 4096);
+        }
+        for (int i = 0; i < 4; ++i) queue(4096);
+        assert(ok == bool(budgeted));
+        if (budgeted) assert(bigQueues >= 1 && arena.failures == failuresBefore);
+        for (auto &b : held) arena.deallocate(b);
+        assert(arena.usedPages == 0 && arena.freeBytes() == 32U * 1024U * 1024U);
+    }
+
     std::puts("ItlDmaArena retire/recycle/reclaim/stats: passed (host mocks only)");
     return 0;
 }
@@ -233,5 +266,5 @@ with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-dma-") as directory:
     src.write_text(program)
     out = Path(directory) / "test"
     subprocess.run(["xcrun", "clang++", "-std=c++14", "-fsanitize=address,undefined",
-                    str(src), "-o", str(out)], check=True)
+                    "-I" + str(root / "include"), str(src), "-o", str(out)], check=True)
     subprocess.run([str(out)], check=True)

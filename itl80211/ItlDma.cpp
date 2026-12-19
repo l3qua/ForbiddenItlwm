@@ -235,6 +235,15 @@ void ItlDmaArena::reclaim()
     publishStats();
 }
 
+// What's left of the pool right now, in bytes. Retired pages still count as used.
+uint32_t ItlDmaArena::freeBytes()
+{
+    IOSimpleLockLock(lock);
+    const uint32_t used = usedPages;
+    IOSimpleLockUnlock(lock);
+    return (BlockCount * PagesPerBlock - used) * PageSize;
+}
+
 void ItlDmaArena::publishStats()
 {
     if (!owner || !lock)

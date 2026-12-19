@@ -110,7 +110,7 @@ static struct {
 } awdlCoexSameChannelProbe;
 static int awdlCoexGeneration = 7, awdlCoexAddingGen = -1, awdlCoexRemovingGen = -1,
     awdlCoexBrokenGeneration = -1, awdlCoexPhyUncertainGen = -1,
-    awdlCoexWide80FailedGen = -1, awdlCoexPendingSlot = -1, awdlCoexBaGen, awdlTlcSlot0Rate,
+    awdlCoexWide80FailedGen = -1, awdlCoexPendingSlot = -1, awdlCoexBaGen,
     awdlCoexQueue = -1,
     awdlCoexTxSetupTried, awdlCoexPhyWidth, awdlCoexOwnWidth,
     awdlCoexPhyResult, awdlCoexMultiBindResult, awdlCoexMacResult, awdlCoexBindStatus,

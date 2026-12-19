@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+**AirDrop & Wi-Fi**
+- **`-itlwmamsdutx` no longer uses up the DMA memory AirDrop needs** ([#152](https://github.com/retropineaple/ForbiddenItlwm/issues/152)), on Tahoe and Sequoia: each Wi-Fi send queue took about 3 MB of the driver's 32 MB instead of 1 MB, so several at once could leave AirDrop or `llw0` without a queue. A queue now gets the larger buffers only while 12 MB stays free after it, and the normal ones otherwise. `mapBudget` in `ITLBssAmsduTx` counts those. Nothing changes without the flag.
+- **Diagnostics:** `tw` and `tr` in `tools/compat/awdl_timeline.sh` now show the width and rate AirDrop frames were sent at, from the card's block-ack reports. They came from the firmware's rate notices, which could still say 20 MHz while frames went out at 80.
+
 **Bluetooth**
 - **`-btleadvswirk`: the Filter Accept List commands BTLEAdvFixup adds no longer confuse `bluetoothd`.** The controller's answers to BTLEAdvFixup's own LE Add/Remove Device To Filter Accept List commands reached `bluetoothd`, which then took one of them as the answer to its own next add or remove. They are now turned into a Command Complete for no command (opcode `0x0000`), and their status is checked: an add the controller refuses is no longer recorded as being in the list. BTLEAdvFixup's own commands also go out one at a time (each waits up to 30 ms for the previous answer), so an IRK clear no longer sends up to 16 removes back to back, past the controller's 3-command limit. New counters: `BTLEAdvSwIrkFalSwallowed`, `BTLEAdvSwIrkFalRefused`, `BTLEAdvSwIrkFalExpired`, `BTLEAdvSwIrkFalPaceTimeouts`.
 

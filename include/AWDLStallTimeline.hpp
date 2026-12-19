@@ -45,8 +45,8 @@ struct StallTimeline {
         kPlanVersion,  // macOS's plan version (low 16 bits)
         kPeer,         // 1 while the peer's station is added
         kAggQueued,    // frames on the peer's aggregation queue
-        kTlcWidth,     // width in MHz of the firmware's latest rate for the peer's station, 0 before any
-        kTlcRate,      // that rate: streams * 100 + MCS (VHT/HT), 0 legacy
+        kSentWidth,    // width in MHz the second's last block-ack report was sent at, 0 without one
+        kSentRate,     // that rate: streams * 100 + MCS (VHT/HT), 0 legacy
         kStates
     };
     struct Entry {

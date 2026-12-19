@@ -91,6 +91,14 @@ int main() {
         ++cases;
     }
 
+    // 6. DMA pool budget: 12 KB buffers only while kPoolReserve stays free after the whole queue.
+    const uint32_t queue = 256U * uint32_t(kBaMapSize);
+    assert(bigMapsFit(queue + kPoolReserve, 256)); ++cases;
+    assert(!bigMapsFit(queue + kPoolReserve - 1, 256)); ++cases;
+    assert(bigMapsFit(32U * 1024U * 1024U, 256) && !bigMapsFit(0, 256)); ++cases;
+    assert(!bigMapsFit(32U * 1024U * 1024U, 1024 * 2)); ++cases;
+    assert(!bigMapsFit(0xffffffffU, 0xffffffffU)); ++cases;   // no 32-bit wrap
+
     printf("BSS A-MSDU helpers: %u cases passed (host only)\n", cases);
     return 0;
 }

@@ -16,10 +16,19 @@ constexpr size_t kCcmpOverhead = 16;         // CCMP ExtIV (8) + MIC (8)
 constexpr size_t kFcsLen = 4;                // 802.11 FCS
 constexpr size_t kMaxBodyDefault = 4096;     // Default TX bounce buffer (VTD)
 constexpr size_t kBaMapSize = 12288;         // 12 KB TX bounce buffer on BSS BA queues
+// What 12 KB buffers must leave free of the 32 MB DMA pool. A queue of 256 takes about 3.2 MB with them and 1.2 MB
+// without; this keeps room for the station's other TIDs and for AWDL's listener, channel 6 and peer queues.
+constexpr uint32_t kPoolReserve = 12U * 1024U * 1024U;
 constexpr unsigned kMaxSubframes = 8;        // Max MSDUs per BSS A-MSDU
 
 inline size_t padLen(size_t subframeLen) {
     return (4U - (subframeLen & 3U)) & 3U;
+}
+
+// Whether a queue of `slots` frames may take kBaMapSize buffers with `poolFree` bytes left in the DMA pool.
+// If not, the whole queue uses 4 KB buffers: A-MSDUs stay possible, only shorter.
+inline bool bigMapsFit(uint32_t poolFree, uint32_t slots) {
+    return uint64_t(slots) * kBaMapSize + kPoolReserve <= poolFree;
 }
 
 // The AP's own maximum MPDU length (what Linux iwlwifi sends as TLC max_mpdu_len).

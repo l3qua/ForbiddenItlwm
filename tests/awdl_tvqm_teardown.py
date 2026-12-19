@@ -143,6 +143,8 @@ struct iwx_rm_sta_cmd { uint8_t sta_id; };
 struct DmaTag {
     uint32_t epochVal = 1;
     unsigned deferCount = 0;
+    uint32_t freeNow = 32U * 1024U * 1024U;
+    uint32_t freeBytes() const { return freeNow; }
     uint32_t epoch() const { return epochVal; }
     void deferRecycling() { ++deferCount; }
 };
@@ -190,7 +192,7 @@ static bool isPeerStation(unsigned s) { return s >= 3 && s <= 11; }
 
 static bool awdlCoexTx = true, awdlCoexData = false, awdlStopping = false, awdlUnassoc = false;
 static bool bssAmsduTx = false;
-static uint32_t bssAmsduTxMapSize = 0, bssAmsduTxMapFallback = 0;
+static uint32_t bssAmsduTxMapSize = 0, bssAmsduTxMapFallback = 0, bssAmsduTxMapBudget = 0;
 static inline bool awdlCoexStateReady(const ieee80211com *ic) {
     return ic->ic_state == IEEE80211_S_RUN || (awdlUnassoc && ic->ic_state == IEEE80211_S_SCAN);
 }
@@ -222,7 +224,14 @@ static inline bool awdlCoexOrphanMatches(const struct iwx_softc *sc, int qid, bo
 static inline void *awdlPeerForTxQueueInGen(const struct iwx_softc *sc, int qid, bool allowPrevious = false) {
     return awdlGenMatches(sc, awdlCoexBaGen, allowPrevious) ? awdlPeerForTxQueue(qid) : nullptr;
 }
-static int bus_dmamap_create(DmaTag *, int, int, int, int, int, void **m) { *m = nullptr; return 0; }
+static std::vector<int> mapSizes;      // the packet maps made, in order
+static int bigMapsLeft = -1;           // 12 KB maps that still succeed; -1 no limit
+static int bus_dmamap_create(DmaTag *, int size, int, int, int, int, void **m) {
+    *m = nullptr;
+    if (size == int(ItlBssAmsdu::kBaMapSize) && bigMapsLeft >= 0 && bigMapsLeft-- == 0) { bigMapsLeft = 0; return ENOMEM; }
+    mapSizes.push_back(size);
+    return 0;
+}
 static uint32_t IWX_AGG_SSN_TO_TXQ_IDX(uint32_t w, int n) { return n ? w % uint32_t(n) : 0; }
 
 static std::vector<std::string> events;
@@ -516,6 +525,32 @@ int main()
     cmdAssignQid = 1;
     ret = driver.iwx_tvqm_enable_txq(&sc, IWX_MGMT_TID, 0, IWX_DEFAULT_QUEUE_SIZE, IWX_MONITOR_STA_ID);
     assert(ret == -EIO && std::string(awdlCoexQueueStage) == "queue-owned");
+
+    // 9. -itlwmamsdutx: a Wi-Fi data queue takes 12 KB buffers only while the pool's reserve stays free, every other
+    //    queue keeps the default, and one failed 12 KB buffer puts the rest of the ring on small ones.
+    const int big = int(ItlBssAmsdu::kBaMapSize), small = MCLBYTES;
+    struct { bool on; uint32_t free; int left, sta, tid; std::vector<int> maps; uint32_t mapSize, budget, fallback; } rings[] = {
+        {false, 32U << 20, -1, IWX_STATION_ID, 0, {small, small, small, small}, 0, 0, 0},
+        {true, 32U << 20, -1, IWX_STATION_ID, 0, {big, big, big, big}, 12288, 0, 0},
+        {true, ItlBssAmsdu::kPoolReserve, -1, IWX_STATION_ID, 0, {small, small, small, small}, 4096, 1, 0},
+        {true, 32U << 20, 1, IWX_STATION_ID, 0, {big, small, small, small}, 4096, 0, 1},
+        {true, 32U << 20, -1, kAwdlBaStationId, 0, {small, small, small, small}, 0, 0, 0},
+        {true, 32U << 20, -1, IWX_STATION_ID, IWX_MGMT_TID, {small, small, small, small}, 0, 0, 0},
+    };
+    for (const auto &want : rings) {
+        resetEnv(sc, dma);
+        useRealTvqm = true;
+        cmdAssignQid = 4;
+        bssAmsduTx = want.on; dma.freeNow = want.free; bigMapsLeft = want.left;
+        bssAmsduTxMapSize = bssAmsduTxMapBudget = bssAmsduTxMapFallback = 0;
+        mapSizes.clear();
+        assert(driver.iwx_tvqm_enable_txq(&sc, want.tid, 0, IWX_DEFAULT_QUEUE_SIZE, want.sta) == 4);
+        assert(mapSizes == want.maps);
+        assert(sc.txq[4].map_size == want.mapSize && bssAmsduTxMapSize == want.mapSize);
+        assert(bssAmsduTxMapBudget == want.budget && bssAmsduTxMapFallback == want.fallback);
+        freeRings(driver, sc);
+    }
+    bssAmsduTx = false; bigMapsLeft = -1;
 
     std::puts("TVQM fail-path disable and awdlCh6TxSetup flush-before-REMOVE_STA: passed (host mocks only)");
     return 0;
