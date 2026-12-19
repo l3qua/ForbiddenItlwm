@@ -577,6 +577,10 @@ private:
     // highest legacy rate; no firmware station change involved).
     bool awdlRate54 = false;
     bool awdlHtEnabled = false;
+    // S2 (-itlawdliwm2x2): 2x2 MIMO HT (MCS15, antennas A+B) for AWDL unicast
+    // data. Needs the station MIMO_EN_MIMO2 flag; falls back to SISO MCS7 when
+    // the firmware/NVM does not expose both TX chains.
+    bool awdlMimo2x2 = false;
     // M2c probe (-itlawdliwmba): ask the peer for a Block Ack session on TID 0
     // before any data path change, so we learn whether it accepts at all.
     bool awdlBaEnabled = false, awdlBaTried = false, awdlBaAccepted = false;
