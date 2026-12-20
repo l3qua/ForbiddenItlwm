@@ -161,7 +161,7 @@ The iwm AWDL backend is opt-in and changes nothing unless enabled. Tested on AC 
 | `-itlawdliwmht` | Allows HT rates for AWDL unicast data (with `-itlawdliwmrate54`) |
 | `-itlawdliwmvo` | Puts AWDL data in the VO access category; EDCA TXOP defaults to 3008 us |
 | `-itlwtxop=N` | Sets the EDCA TXOP in microseconds (1..8160); requires `-itlawdliwmvo` |
-| `-itlawdliwmba` | Sends AWDL data on the aggregation queue (TID 7) and reclaims completions from Block Ack notifications |
+| `-itlawdliwmba` | Sends AWDL data on the aggregation queue (TID 7) and reclaims completions from Block Ack notifications. **Warning (AC 9560):** AWDL TX aggregation on this queue can end in a firmware software error (`firmware-sw-error`, `ITLAWDLCoexFaults=1`, `Stage=firmware-fault-disabled`) that keeps Wi-Fi down until a reboot. Seen with enlarged aggregate limits (16 frames / 8 ms) and once at the default 8-frame limit after ~11k frames |
 | `-itlawstart` | Posts `APPLE80211_M_AWDL_AVAILABILITY_WINDOW_START`/`END` events from the iwm PeerSchedule clock so IO80211's peer manager sees the AW start |
 | `-itlawdliwmstallrec` | Opt-in TX stall recovery (off by default; enable only to reproduce the 9461 stall path) |
 
