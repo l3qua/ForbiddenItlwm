@@ -123,6 +123,7 @@ static unsigned awdlCoexChannel = 149;
 constexpr uint64_t kAwdlGateAwWindowUS = 4000, kAwdlGateAwakeUS = 100000;
 static int awdlCoexBaFailedGen = -1, awdlCoexBaTxResetting = -1;
 static bool awdlCoexAdded = true, awdlCoexBaFilterOff, awdlCoexBaTxEnabled = true, awdlUnassoc = false;
+static uint32_t awdlCoexBaRxSessionTid[8];
 static uint32_t awdlCoexToken = 5, awdlCoexBaStatus, awdlCoexBaSessions, awdlCoexBaAnswers, awdlCoexBaAnswerErrors,
     awdlCoexBaOtherPeer, awdlCoexBaRxIdleTeardowns, awdlCoexBaDelbasSent, awdlCoexDelbaForced, awdlCoexDelbaConfirmed,
     awdlCoexDelbaRxTidRemoved, awdlCoexRateWindowOK, awdlCoexRateWindowFailed, awdlCoexBaRxDeclined, awdlCoexBaRxCancelled,

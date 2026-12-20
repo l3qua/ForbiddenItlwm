@@ -172,7 +172,7 @@ Neither is confirmed working over Wi-Fi yet. Up to 0.7.0, wireless Sidecar stopp
 The release after 0.8.0-alpha.1 sends real-time packets before bulk data, but it hasn't been tested with an iPad or a second Mac. If either still fails there, run this during the attempt and add the output to the issue:
 
 ```
-ioreg -l -w0 | grep -E '"(ITLAWDLRealTime|ITLAWDLCoexDataRxTids|ITLAWDLCoexRtgShare|ItlwmAWDLTxRealTime|ItlwmAWDLTxRealTimeDropped|ItlwmLLWActive)"'
+ioreg -l -w0 | grep -E '"(ITLAWDLRealTime|ITLAWDLCoexDataRxTids|ITLAWDLCoexBaRxTids|ITLAWDLCoexRtgShare|ItlwmAWDLTxRealTime|ItlwmAWDLTxRealTimeDropped|ItlwmLLWActive)"'
 ```
 
 If the Sidecar screen is black, try it over a USB cable. Sidecar over USB doesn't use this driver, so if it's black there too, the problem is probably on the graphics side.

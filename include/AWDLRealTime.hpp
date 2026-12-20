@@ -16,12 +16,20 @@ constexpr size_t kTrafficRegistrationLength = 0xb8;
 
 // The services Apple's driver treats as low latency. The index + 1 is the service's number below. The names are
 // stored inline: a pointer here would be a relocation beside the vtables that tools/abi/audit_vtable.py can't name.
-struct RealTimeService { char name[16]; uint32_t length; };
+struct RealTimeService { char name[24]; uint32_t length; };
 constexpr RealTimeService kRealTimeServices[] = {
     {"sidecar", 7}, {"rtmode", 6}, {"airplay", 7}, {"ensemble", 8},
     {"MPRemoteCamera", 14}, {"RemoteCamera", 12}, {"TVRemoteCamera", 14}, {"RemoteScreen", 12},
+    {"ContinuityRealTimeGroup", 23},   // not on Apple's list: a real-time group by name, Universal Control's kind
 };
 constexpr unsigned kRealTimeServiceCount = sizeof(kRealTimeServices) / sizeof(kRealTimeServices[0]);
+// IO80211 starts a real-time group under its kind's name (ensemble and the five after it; addPeerToRealTimeGroup) and
+// always ends it as "ensemble" (removePeerFromRealTimeGroup), once the peer's last one is over. So they are one entry.
+constexpr uint8_t kRealTimeGroupService = 4;
+inline uint8_t realTimeEntryService(uint8_t service)
+{
+    return service > kRealTimeGroupService ? kRealTimeGroupService : service;
+}
 
 struct TrafficRegistration {
     uint8_t peer[6];
@@ -75,7 +83,8 @@ struct RealTimePeers {
     {
         if (!r.service)
             return false;
-        const uint64_t want = key(r.peer, r.service);
+        const uint8_t service = realTimeEntryService(r.service);
+        const uint64_t want = key(r.peer, service);
         const bool anyPeer = !(want >> 8);
         if (r.active) {
             if (anyPeer || (r.peer[0] & 1))
@@ -93,7 +102,7 @@ struct RealTimePeers {
         bool changed = false;
         for (unsigned i = 0; i < capacity; ++i) {
             uint64_t now = __atomic_load_n(&entry[i], __ATOMIC_ACQUIRE);
-            if (now && (anyPeer ? uint8_t(now) == r.service : now == want) &&
+            if (now && (anyPeer ? uint8_t(now) == service : now == want) &&
                 __atomic_compare_exchange_n(&entry[i], &now, uint64_t(0), false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
                 changed = true;
         }

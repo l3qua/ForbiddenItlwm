@@ -7429,6 +7429,8 @@ static bool awdlRealTimePeer(const uint8_t *peer)
 // Unicast data frames to this Mac by TID, the last entry for frames without one: what the listener received, before
 // any check. Universal Control's peer opens a receive session on TID 1 (#120) and Continuity Camera's video uses 7.
 static uint32_t awdlCoexDataRxTid[9];
+// Receive sessions agreed with peers, by TID, to compare with the above.
+static uint32_t awdlCoexBaRxSessionTid[8];
 // The pending sync frame carries macOS's unicast MI (the only sync frame addressed to one peer). Its firmware TX
 // status goes back to IO80211 as data-path event 0x45 (AirportItlwmV2.cpp, itlAWDLUmiTxResult): acked only when
 // the firmware reported this frame itself as sent; a timeout, flush, restart or failed submit reports not acked.
@@ -8895,6 +8897,10 @@ static void awdlCoexPublish()
                 snprintf(rt, sizeof(rt), "0:%u 1:%u 2:%u 3:%u 4:%u 5:%u 6:%u 7:%u none:%u",
                          t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8]);
                 root->setProperty("ITLAWDLCoexDataRxTids", rt);
+                const uint32_t (&b)[8] = awdlCoexBaRxSessionTid;
+                snprintf(rt, sizeof(rt), "0:%u 1:%u 2:%u 3:%u 4:%u 5:%u 6:%u 7:%u",
+                         b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+                root->setProperty("ITLAWDLCoexBaRxTids", rt);
             }
             root->setProperty("ITLAWDLCoexRtGateBypass", awdlCoexRtGateBypass, 32);
             root->setProperty("ITLAWDLCoexRtGateVo", awdlCoexRtGateVo, 32);
@@ -11886,6 +11892,7 @@ awdlCoexBaRxPeer(struct iwx_softc *sc, ItlAWDL::PeerSlot &awdlPeer, int gen, uin
             awdlPeer.rxTids |= tidBit;
             awdlPeer.rxTidToken[request.tid] = request.token;
             ++awdlCoexBaSessions;
+            ++awdlCoexBaRxSessionTid[request.tid & 7];
             awdlPeer.rxTidLastUS[request.tid] = awdlUptimeUS();
         }
         // A DELBA received during the firmware wait takes precedence over this answer.

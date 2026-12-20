@@ -40,6 +40,11 @@ int main()
     // two services for one peer: it stays until both end
     assert(set(P, "sidecar", true) && set(P, "ensemble", false) && t.contains(P));
     assert(set(P, "sidecar", false) && !t.contains(P) && !set(P, "sidecar", false));
+    // a group starts under its kind's name and ends as "ensemble" (Continuity Camera on 26.7.1 did this)
+    assert(set(P, "RemoteCamera", true) && t.contains(P) && set(P, "ensemble", false) && !t.contains(P));
+    assert(set(P, "ContinuityRealTimeGroup", true) && !set(P, "RemoteScreen", true) && t.count() == 1);
+    assert(set(Q, "RemoteCamera", true) && set(P, "ensemble", false) && !t.contains(P) && t.contains(Q));
+    assert(set(Q, "sidecar", true) && set(Q, "ensemble", false) && t.contains(Q) && set(Q, "sidecar", false) && !t.count());
     // a start without an address isn't kept; an end without one ends that service for everyone
     assert(!set(none, "ensemble", true) && !t.count());
     assert(set(P, "ensemble", true) && set(Q, "ensemble", true) && set(Q, "rtmode", true));
