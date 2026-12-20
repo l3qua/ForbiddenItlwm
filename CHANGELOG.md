@@ -5,7 +5,7 @@
 ## Unreleased
 
 **AirDrop & Wi-Fi**
-- **`-itlwmamsdutx` no longer uses up the DMA memory AirDrop needs** ([#152](https://github.com/retropineaple/ForbiddenItlwm/issues/152)), on Tahoe and Sequoia: each Wi-Fi send queue took about 3 MB of the driver's 32 MB instead of 1 MB, so several at once could leave AirDrop or `llw0` without a queue. A queue now gets the larger buffers only while 12 MB stays free after it, and the normal ones otherwise. `mapBudget` in `ITLBssAmsduTx` counts those. Nothing changes without the flag.
+- **New opt-in flag `-itlwmamsdutx`** ([#152](https://github.com/retropineaple/ForbiddenItlwm/issues/152)): packs up to 8 packets into one frame when the Mac sends over normal Wi-Fi, when the access point and the card's firmware allow it. Off by default; AirDrop is not affected. On Tahoe and Sequoia each Wi-Fi send queue then takes about 3 MB of the driver's 32 MB instead of 1 MB, so a queue gets the larger buffers only while 12 MB stays free after it, and the normal ones otherwise (`mapBudget` in `ITLBssAmsduTx` counts those). The first test build posted in #152 doesn't have this limit.
 - **Diagnostics:** `tw` and `tr` in `tools/compat/awdl_timeline.sh` now show the width and rate AirDrop frames were sent at, from the card's block-ack reports. They came from the firmware's rate notices, which could still say 20 MHz while frames went out at 80.
 
 **Bluetooth**
