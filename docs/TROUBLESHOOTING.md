@@ -167,7 +167,9 @@ From 0.8.0-alpha.1, Continuity Camera uses the companion `llw0` interface and RT
 
 ## Sidecar or Universal Control don't work
 
-Not supported yet. Sidecar and Universal Control need AWDL traffic registration, which the driver doesn't do yet; Sidecar over USB works (#42).
+Neither is confirmed working over Wi-Fi yet. Up to 0.7.0, wireless Sidecar stopped about 3 seconds after it started, because the driver didn't support the AWDL traffic registration it needs ([#42](https://github.com/retropineaple/ForbiddenItlwm/issues/42)). 0.8.0-alpha.1 adds that support, but one user still gets a black Sidecar screen and a frozen Universal Control cursor ([#181](https://github.com/retropineaple/ForbiddenItlwm/issues/181)), cause unknown.
+
+If the Sidecar screen is black, try it over a USB cable. Sidecar over USB doesn't use this driver, so if it's black there too, the problem is probably on the graphics side.
 
 ## Bluetooth turns off after some hours, and `bluetoothd` crash reports say `KERN_MEMORY_ERROR`
 
