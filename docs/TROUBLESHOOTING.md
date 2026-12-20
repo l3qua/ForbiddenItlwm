@@ -169,6 +169,12 @@ From 0.8.0-alpha.1, Continuity Camera uses the companion `llw0` interface and RT
 
 Neither is confirmed working over Wi-Fi yet. Up to 0.7.0, wireless Sidecar stopped about 3 seconds after it started, because the driver didn't support the AWDL traffic registration it needs ([#42](https://github.com/retropineaple/ForbiddenItlwm/issues/42)). 0.8.0-alpha.1 adds that support, but one user still gets a black Sidecar screen and a frozen Universal Control cursor ([#181](https://github.com/retropineaple/ForbiddenItlwm/issues/181)), cause unknown.
 
+The release after 0.8.0-alpha.1 sends real-time packets before bulk data, but it hasn't been tested with an iPad or a second Mac. If either still fails there, run this during the attempt and add the output to the issue:
+
+```
+ioreg -l -w0 | grep -E '"(ITLAWDLRealTime|ITLAWDLCoexDataRxTids|ITLAWDLCoexRtgShare|ItlwmAWDLTxRealTime|ItlwmAWDLTxRealTimeDropped|ItlwmLLWActive)"'
+```
+
 If the Sidecar screen is black, try it over a USB cable. Sidecar over USB doesn't use this driver, so if it's black there too, the problem is probably on the graphics side.
 
 ## Bluetooth turns off after some hours, and `bluetoothd` crash reports say `KERN_MEMORY_ERROR`

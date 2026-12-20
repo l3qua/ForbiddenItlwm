@@ -192,4 +192,6 @@ a=s.index('iwx_rx_mpdu_mq(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib
 # The MLD listener's link counts as hearing everything on its channel (awdlCoexHearsAll), and each unicast data frame
 # is timed for its BSSID rule (iwx_mld_awdl.h).
 # Non-WCL (Sonoma/Ventura): nativeScan sets ic_native_scan_active so directed scan beacons/probe responses pass ch6/coex isolation (WCL path unchanged).
-a=s.index('iwx_rx_frame(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='753d0b39c6d781a4ddf478932ed04f70bb2ca25c638b2dbef926fb38e8833d05'
+# ITLAWDLCoexDataRxTids: each unicast data frame to this Mac is counted by its TID (one counter before the checks;
+# every receive check and the hand-off are unchanged).
+a=s.index('iwx_rx_frame(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='8a2f67278e2350a1c9d675ca882418f6b93ef16f37288daec6e2694408cb0cfa'

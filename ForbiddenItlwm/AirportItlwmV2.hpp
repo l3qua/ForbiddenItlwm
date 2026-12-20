@@ -27,6 +27,7 @@
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <AWDLTxPass.hpp>
+#include <AWDLRealTime.hpp>
 #include <IOKit/IOFilterInterruptEventSource.h>
 
 #include "ItlIwm.hpp"

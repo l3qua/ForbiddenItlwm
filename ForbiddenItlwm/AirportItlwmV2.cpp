@@ -69,6 +69,10 @@ volatile uint64_t itlAWDLUmiAtUS;
 // 1 while the companion low-latency interface (llw0 / Continuity Camera) is active.
 volatile uint32_t itlAWDLLlwActive;
 extern void itlAWDLTouchLlwTraffic();
+// ItlIwx.cpp: a real-time session (Sidecar, Universal Control, Continuity Camera) with a peer starts or ends, and all
+// of them end.
+extern void itlAWDLTrafficRegistration(const ItlAWDL::TrafficRegistration &);
+extern void itlAWDLTrafficRegistrationClear();
 static bool itlAWDLUmiOn()
 {
     static int cached = -1;
@@ -426,8 +430,14 @@ IOReturn ItlAWDLInterface::setAWDL_PEER_TRAFFIC_REGISTRATION(apple80211_awdl_pee
 {
     if (!nativeState.accept)
         return unsupported("setAWDL_PEER_TRAFFIC_REGISTRATION");
-    // Acknowledged only. Its embedded pointer is neither read nor kept.
-    return data ? kIOReturnSuccess : kIOReturnBadArgument;
+    if (!data)
+        return kIOReturnBadArgument;
+    // Acknowledged, as before, whatever it says. The peer, the service and start or end are read (AWDLRealTime.hpp);
+    // its embedded pointer is neither read nor kept.
+    ItlAWDL::TrafficRegistration registration;
+    if (ItlAWDL::parseTrafficRegistration(reinterpret_cast<const uint8_t *>(data), &registration))
+        itlAWDLTrafficRegistration(registration);
+    return kIOReturnSuccess;
 }
 
 // -itlpeercache: IO80211 asks the driver to keep an AWDL peer in the "firmware
@@ -1063,6 +1073,8 @@ IOReturn ItlAWDLInterface::setAWDL_SYNC_ENABLED(apple80211_awdl_sync_enabled *da
     if (result == kIOReturnSuccess && nativeState.accept) {
         setProperty("ItlwmAWDLSyncEnabledRequested", data->enabled, 32);
         itlAWDLSyncOn = data->enabled ? 1 : 0;
+        if (!data->enabled)
+            itlAWDLTrafficRegistrationClear();
         // The peer manager exists by now. Reject reasons are behind these flags.
         if (data->enabled && debugFlagsWanted && !debugFlagsSet) {
             debugFlagsSet = true;
@@ -1433,35 +1445,46 @@ UInt32 ItlAWDLInterface::acceptTransmit(IOSkywalkPacket *const *packets, UInt32 
     for (; accepted < count && transmitDoneCount < transmitFrameCount; ++accepted) {
         UInt32 length = 0;
         const auto *bytes = itlPacketFrame(reinterpret_cast<ItlSkywalkPacketView *>(packets[accepted]), &length);
-        bool queued = false;
-        if (bytes && length >= 14 && length <= sizeof(transmitFrames->bytes) && transmitFrames &&
-            transmitQueued < transmitFrameCount) {
-            auto &frame = transmitFrames[(transmitHead + transmitQueued) % transmitFrameCount];
-            memcpy(frame.bytes, bytes, length);
-            frame.length = uint16_t(length);
-            frame.lowLatency = 0;
-            ++transmitQueued;
-            queued = true;
-        }
-        if (!queued) ++transmitDropped;
+        if (!bytes || !queueTransmit(bytes, length, false)) ++transmitDropped;
         transmitDone[transmitDoneCount++] = packets[accepted];
     }
     transmitAccepted += accepted;
     return accepted;
 }
 
+// Copies one Ethernet frame to the end of its queue: the real-time queue for llw0's frames and awdl0's video and voice
+// packets (realTimeFrame), the bulk queue for the rest. False when that queue is full or the frame isn't usable.
+bool ItlAWDLInterface::queueTransmit(const uint8_t *bytes, size_t length, bool lowLatency)
+{
+    if (!transmitFrames || !bytes || length < 14 || length > sizeof(transmitFrames->bytes))
+        return false;
+    const bool urgent = urgentFrames && ItlAWDL::realTimeFrame(bytes, length, lowLatency);
+    TransmitFrame *ring = urgent ? urgentFrames : transmitFrames;
+    const unsigned capacity = urgent ? urgentFrameCount : transmitFrameCount;
+    unsigned &queued = urgent ? urgentQueued : transmitQueued;
+    if (queued >= capacity) {
+        if (urgent)
+            ++urgentDropped;
+        return false;
+    }
+    auto &frame = ring[((urgent ? urgentHead : transmitHead) + queued) % capacity];
+    memcpy(frame.bytes, bytes, length);
+    frame.length = uint16_t(length);
+    frame.lowLatency = lowLatency;
+    ++queued;
+    if (urgent) {
+        ++urgentAccepted;
+        urgentPeak = max(urgentPeak, urgentQueued);
+    }
+    return true;
+}
+
 bool ItlAWDLInterface::enqueueLowLatencyTransmit(const uint8_t *bytes, size_t length)
 {
-    if (!dataTransmitEnabled || !bytes || length < 14 || length > sizeof(transmitFrames->bytes) ||
-        !transmitFrames || transmitQueued >= transmitFrameCount) {
+    if (!dataTransmitEnabled || !queueTransmit(bytes, length, true)) {
         ++transmitDropped;
         return false;
     }
-    auto &frame = transmitFrames[(transmitHead + transmitQueued) % transmitFrameCount];
-    memcpy(frame.bytes, bytes, length);
-    frame.length = uint16_t(length);
-    frame.lowLatency = 1;
-    ++transmitQueued;
     itlAWDLTouchLlwTraffic();
     return true;
 }
@@ -1470,7 +1493,7 @@ bool ItlAWDLInterface::popTransmit(uint8_t *output, size_t available, size_t *wr
                                    const uint8_t *holdPayloadFor, bool holdEverySize, const ItlAWDL::TxPassList *pass,
                                    const ItlAWDL::TxPassList *holdList)
 {
-    ++transmitDepthBins[ItlAWDL::depthBin(transmitQueued + parkedQueued)];
+    ++transmitDepthBins[ItlAWDL::depthBin(transmitQueued + urgentQueued + parkedQueued)];
     // Whether a peer's unicast data waits now: the one peer the radio holds (holdPayloadFor), a further slot's
     // peer that can't take frames now (holdList, -itlawdlmultipeer), or, while the listener is on a second channel
     // (-itlschedsecond), every peer that isn't on that channel (pass).
@@ -1496,135 +1519,165 @@ bool ItlAWDLInterface::popTransmit(uint8_t *output, size_t available, size_t *wr
             }
         }
     };
-    // The parked frames first: of the peers no longer held, the one whose frame was parked first, its oldest frame.
-    while (parkedQueued) {
-        int pick = -1;
-        uint32_t oldest = 0;
-        for (unsigned i = 0; i < parkedPeerCount; ++i) {
-            const uint32_t order = parkedFrames[parkedPeerTable[i].first].order;
-            if (!peerHeld(parkedPeerTable[i].addr) && (pick < 0 || int32_t(order - oldest) < 0)) {
-                pick = int(i);
-                oldest = order;
-            }
-        }
-        if (pick < 0)
-            break;
-        auto &peer = parkedPeerTable[pick];
-        const unsigned index = peer.first;
-        auto &frame = parkedFrames[index];
-        const auto result = frame.lowLatency
-            ? ItlAWDL::buildPlainDataFrameFromEthernet(frame.bytes, frame.length, localFrameAddress,
-                                                       transmitSequence, output, available, written)
-            : ItlAWDL::buildDataFrameFromEthernet(frame.bytes, frame.length, localFrameAddress,
-                                                  transmitSequence, output, available, written);
-        peer.first = frame.next;
-        if (!--peer.count) {
-            parkedPeerTable[pick] = parkedPeerTable[--parkedPeerCount];
-        }
-        frame.length = 0;   // an empty slot until the ring's head passes it
-        --parkedQueued;
-        while (parkedUsed && !parkedFrames[parkedHead].length) {
-            parkedHead = (parkedHead + 1) % parkedFrameCount;
-            --parkedUsed;
-        }
-        notePeer();
-        ++transmitPopped;
-        if (result == ItlAWDL::BuildResult::Ready) {
-            ++transmitSequence;
-            return true;
-        }
-        ++transmitDropped;
-    }
-    while (transmitQueued) {
-        const auto &frame = transmitFrames[transmitHead];
-        const auto result = frame.lowLatency
-            ? ItlAWDL::buildPlainDataFrameFromEthernet(frame.bytes, frame.length, localFrameAddress,
-                                                       transmitSequence, output, available, written)
-            : ItlAWDL::buildDataFrameFromEthernet(frame.bytes, frame.length, localFrameAddress,
-                                                  transmitSequence, output, available, written);
-        // Hold what is for the capped peer. With holdEverySize (iface160) that is every unicast data frame for
-        // it: a short frame let past would overtake the held packets of the same QUIC connection on the
-        // listener's unpaused queue, and QUIC counts overtaken packets as lost. Without it, only payload-sized
-        // frames, as on iface157 to iface159. Held frames are parked, in order, so the frames behind them for
-        // other peers still go; once some of its frames are parked, all of that peer's later ones join them.
-        // A peer held by the pass list (another channel) waits with every size: it isn't there to hear any. Group
-        // frames wait under their group address while the list is active, as the peers on the home channel would
-        // miss them; they're only ever parked then, so without a list they go as before.
-        const bool dataFrame = result == ItlAWDL::BuildResult::Ready && output[0] == 0x08;
-        const bool unicastData = dataFrame && !(output[4] & 1);
-        const bool held = (unicastData && holdPayloadFor && (holdEverySize || *written >= 1200) &&
-                           ItlAWDL::sameAddress(output + 4, holdPayloadFor)) ||
-            (unicastData && listHeld(output + 4)) || (dataFrame && pass && pass->holds(output + 4));
-        const int parkedAt = dataFrame && parkedQueued ? findParked(output + 4) : -1;
-        const bool behindParked = parkedAt >= 0;
-        if (held || behindParked) {
-            const bool shortFrame = *written < 1200;
-            // A frame held only by the pass list (another channel) may use half the ring: the rest stays for the
-            // home channel's own holds, so a visit can't fill it and stop awdl0 behind a held frame once home.
-            const bool passOnly = !(unicastData && holdPayloadFor && ItlAWDL::sameAddress(output + 4, holdPayloadFor)) &&
-                !(unicastData && listHeld(output + 4)) && pass && pass->holds(output + 4);
-            const bool roomForPass = !passOnly || parkedUsed < parkedFrameCount / 2;
-            if (parkedFrames && parkedUsed < parkedFrameCount && roomForPass &&
-                (behindParked || parkedPeerCount < parkedPeerMax)) {
-                const unsigned index = (parkedHead + parkedUsed) % parkedFrameCount;
-                auto &slot = parkedFrames[index];
-                slot.length = frame.length;
-                slot.next = 0xffff;
-                slot.order = ++parkedSerial;
-                slot.lowLatency = frame.lowLatency;
-                memcpy(slot.bytes, frame.bytes, frame.length);
-                if (behindParked) {
-                    auto &peer = parkedPeerTable[parkedAt];
-                    parkedFrames[peer.last].next = uint16_t(index);
-                    peer.last = uint16_t(index);
-                    ++peer.count;
-                } else {
-                    auto &peer = parkedPeerTable[parkedPeerCount++];
-                    memcpy(peer.addr, output + 4, sizeof(peer.addr));
-                    peer.first = peer.last = uint16_t(index);
-                    peer.count = 1;
+    // The parked frames: of the peers no longer held, the one whose frame was parked first, its oldest frame. A peer's
+    // real-time frames are the first of its list; `urgent` takes only those.
+    auto popParked = [&](bool urgent) -> bool {
+        while (parkedQueued) {
+            int pick = -1;
+            uint32_t oldest = 0;
+            for (unsigned i = 0; i < parkedPeerCount; ++i) {
+                if (urgent && parkedPeerTable[i].lastUrgent == kNoFrame)
+                    continue;
+                const uint32_t order = parkedFrames[parkedPeerTable[i].first].order;
+                if (!peerHeld(parkedPeerTable[i].addr) && (pick < 0 || int32_t(order - oldest) < 0)) {
+                    pick = int(i);
+                    oldest = order;
                 }
-                ++parkedUsed;
-                ++parkedQueued;
-                parkedPeak = max(parkedPeak, parkedQueued);
-                notePeer();
-                ++transmitParked;
-                if (shortFrame)
+            }
+            if (pick < 0)
+                break;
+            auto &peer = parkedPeerTable[pick];
+            const unsigned index = peer.first;
+            auto &frame = parkedFrames[index];
+            const auto result = frame.lowLatency
+                ? ItlAWDL::buildPlainDataFrameFromEthernet(frame.bytes, frame.length, localFrameAddress,
+                                                           transmitSequence, output, available, written)
+                : ItlAWDL::buildDataFrameFromEthernet(frame.bytes, frame.length, localFrameAddress,
+                                                      transmitSequence, output, available, written);
+            if (peer.lastUrgent == index)
+                peer.lastUrgent = kNoFrame;   // that was the last of its real-time frames
+            peer.first = frame.next;
+            if (!--peer.count) {
+                parkedPeerTable[pick] = parkedPeerTable[--parkedPeerCount];
+            }
+            frame.length = 0;   // an empty slot until the ring's head passes it
+            --parkedQueued;
+            while (parkedUsed && !parkedFrames[parkedHead].length) {
+                parkedHead = (parkedHead + 1) % parkedFrameCount;
+                --parkedUsed;
+            }
+            notePeer();
+            ++transmitPopped;
+            if (result == ItlAWDL::BuildResult::Ready) {
+                ++transmitSequence;
+                return true;
+            }
+            ++transmitDropped;
+        }
+        return false;
+    };
+    // The real-time queue or the bulk one.
+    auto popRing = [&](bool urgent) -> bool {
+        TransmitFrame *const ring = urgent ? urgentFrames : transmitFrames;
+        const unsigned ringCount = urgent ? urgentFrameCount : transmitFrameCount;
+        unsigned &ringHead = urgent ? urgentHead : transmitHead;
+        unsigned &ringQueued = urgent ? urgentQueued : transmitQueued;
+        while (ringQueued) {
+            const auto &frame = ring[ringHead];
+            const auto result = frame.lowLatency
+                ? ItlAWDL::buildPlainDataFrameFromEthernet(frame.bytes, frame.length, localFrameAddress,
+                                                           transmitSequence, output, available, written)
+                : ItlAWDL::buildDataFrameFromEthernet(frame.bytes, frame.length, localFrameAddress,
+                                                      transmitSequence, output, available, written);
+            // Hold what is for the capped peer. With holdEverySize (iface160) that is every unicast data frame for
+            // it: a short frame let past would overtake the held packets of the same QUIC connection on the
+            // listener's unpaused queue, and QUIC counts overtaken packets as lost. Without it, only payload-sized
+            // frames, as on iface157 to iface159. Held frames are parked, in order, so the frames behind them for
+            // other peers still go; once some of its frames are parked, all of that peer's later ones join them.
+            // A peer held by the pass list (another channel) waits with every size: it isn't there to hear any. Group
+            // frames wait under their group address while the list is active, as the peers on the home channel would
+            // miss them; they're only ever parked then, so without a list they go as before.
+            const bool dataFrame = result == ItlAWDL::BuildResult::Ready && output[0] == 0x08;
+            const bool unicastData = dataFrame && !(output[4] & 1);
+            const bool held = (unicastData && holdPayloadFor && (holdEverySize || *written >= 1200) &&
+                               ItlAWDL::sameAddress(output + 4, holdPayloadFor)) ||
+                (unicastData && listHeld(output + 4)) || (dataFrame && pass && pass->holds(output + 4));
+            const int parkedAt = dataFrame && parkedQueued ? findParked(output + 4) : -1;
+            // A real-time frame may pass its peer's parked bulk frames, but not its parked real-time ones.
+            const bool behindParked = parkedAt >= 0 &&
+                (!urgent || parkedPeerTable[parkedAt].lastUrgent != kNoFrame);
+            if (held || behindParked) {
+                const bool shortFrame = *written < 1200;
+                // A frame held only by the pass list (another channel) may use half the ring: the rest stays for the
+                // home channel's own holds, so a visit can't fill it and stop awdl0 behind a held frame once home.
+                const bool passOnly = !(unicastData && holdPayloadFor && ItlAWDL::sameAddress(output + 4, holdPayloadFor)) &&
+                    !(unicastData && listHeld(output + 4)) && pass && pass->holds(output + 4);
+                const bool roomForPass = !passOnly || parkedUsed < parkedFrameCount / 2;
+                if (parkedFrames && parkedUsed < parkedFrameCount && roomForPass &&
+                    (parkedAt >= 0 || parkedPeerCount < parkedPeerMax)) {
+                    const unsigned index = (parkedHead + parkedUsed) % parkedFrameCount;
+                    auto &slot = parkedFrames[index];
+                    slot.length = frame.length;
+                    slot.next = kNoFrame;
+                    slot.order = ++parkedSerial;
+                    slot.lowLatency = frame.lowLatency;
+                    memcpy(slot.bytes, frame.bytes, frame.length);
+                    if (parkedAt >= 0) {
+                        auto &peer = parkedPeerTable[parkedAt];
+                        // Bulk goes to the end of the peer's list, real-time after its last real-time frame.
+                        const uint16_t after = urgent ? peer.lastUrgent : peer.last;
+                        uint16_t &link = after == kNoFrame ? peer.first : parkedFrames[after].next;
+                        slot.next = link;
+                        link = uint16_t(index);
+                        if (slot.next == kNoFrame)
+                            peer.last = uint16_t(index);
+                        if (urgent)
+                            peer.lastUrgent = uint16_t(index);
+                        ++peer.count;
+                    } else {
+                        auto &peer = parkedPeerTable[parkedPeerCount++];
+                        memcpy(peer.addr, output + 4, sizeof(peer.addr));
+                        peer.first = peer.last = uint16_t(index);
+                        peer.lastUrgent = urgent ? uint16_t(index) : kNoFrame;
+                        peer.count = 1;
+                    }
+                    ++parkedUsed;
+                    ++parkedQueued;
+                    parkedPeak = max(parkedPeak, parkedQueued);
+                    notePeer();
+                    ++transmitParked;
+                    if (shortFrame)
+                        ++transmitHeldShort;
+                    ringHead = (ringHead + 1) % ringCount;
+                    --ringQueued;
+                    continue;
+                }
+                if (parkedFrames && parkedUsed < parkedFrameCount)
+                    ++parkedTableFull;   // room in the ring, but every peer entry is taken
+                // No room to park it: it waits at the head, and what is behind it waits too, as before.
+                // Once per frame, not once per attempt: the pump asks again every millisecond.
+                if (shortFrame && transmitHeldMark != transmitPopped + 1) {
+                    transmitHeldMark = transmitPopped + 1;
                     ++transmitHeldShort;
-                transmitHead = (transmitHead + 1) % transmitFrameCount;
-                --transmitQueued;
-                continue;
+                }
+                return false;
             }
-            if (parkedFrames && parkedUsed < parkedFrameCount)
-                ++parkedTableFull;   // room in the ring, but every peer entry is taken
-            // No room to park it: it waits at the head, and what is behind it waits too, as before.
-            // Once per frame, not once per attempt: the pump asks again every millisecond.
-            if (shortFrame && transmitHeldMark != transmitPopped + 1) {
-                transmitHeldMark = transmitPopped + 1;
-                ++transmitHeldShort;
+            ringHead = (ringHead + 1) % ringCount;
+            --ringQueued;
+            ++transmitPopped;
+            if (result == ItlAWDL::BuildResult::Ready) {
+                if (parkedQueued)
+                    ++transmitPassed;   // Went ahead of the held peer's frames.
+                ++transmitSequence;
+                return true;
             }
-            return false;
+            ++transmitDropped;
         }
-        transmitHead = (transmitHead + 1) % transmitFrameCount;
-        --transmitQueued;
-        ++transmitPopped;
-        if (result == ItlAWDL::BuildResult::Ready) {
-            if (parkedQueued)
-                ++transmitPassed;   // Went ahead of the held peer's frames.
-            ++transmitSequence;
-            return true;
-        }
-        ++transmitDropped;
-    }
-    return false;
+        return false;
+    };
+    // Real-time packets pass bulk data, parked or not, as they do through the Broadcom chip's queue per access
+    // category. Each kind keeps its own order, and a packet's kind comes from its socket, so a connection's packets
+    // never pass each other. Frames parked before this call still go before newer ones of their kind.
+    return popParked(true) || popRing(true) || popParked(false) || popRing(false);
 }
 
 bool ItlAWDLInterface::popTransmitFor(uint8_t *output, size_t available, size_t *written, const uint8_t *destination,
                                       size_t maxLength)
 {
-    if (!output || !written || !destination || parkedQueued || !transmitQueued)
+    if (!output || !written || !destination || parkedQueued || !(transmitQueued || urgentQueued))
         return false;
-    const auto &frame = transmitFrames[transmitHead];
+    const bool urgent = urgentQueued != 0;   // the queue popTransmit takes from next
+    const auto &frame = urgent ? urgentFrames[urgentHead] : transmitFrames[transmitHead];
     if (frame.length < 14 || !ItlAWDL::sameAddress(frame.bytes, destination))
         return false;
     size_t length = 0;
@@ -1636,8 +1689,13 @@ bool ItlAWDLInterface::popTransmitFor(uint8_t *output, size_t available, size_t 
     if (result != ItlAWDL::BuildResult::Ready || length > maxLength || output[0] != 0x08 || (output[4] & 1) ||
         !ItlAWDL::sameAddress(output + 4, destination))
         return false;   // left for popTransmit, which handles it as before (a bad one is dropped there)
-    transmitHead = (transmitHead + 1) % transmitFrameCount;
-    --transmitQueued;
+    if (urgent) {
+        urgentHead = (urgentHead + 1) % urgentFrameCount;
+        --urgentQueued;
+    } else {
+        transmitHead = (transmitHead + 1) % transmitFrameCount;
+        --transmitQueued;
+    }
     ++transmitPopped;
     ++transmitSequence;
     *written = length;
@@ -1666,13 +1724,16 @@ bool ItlAWDLInterface::serviceTransmit()
         setProperty("ItlwmAWDLTxParkedPeak", parkedPeak, 32);
         setProperty("ItlwmAWDLTxParkTableFull", parkedTableFull, 32);
         setProperty("ItlwmAWDLTxPassedParked", transmitPassed, 32);
+        setProperty("ItlwmAWDLTxRealTime", urgentAccepted, 32);
+        setProperty("ItlwmAWDLTxRealTimePeak", urgentPeak, 32);
+        setProperty("ItlwmAWDLTxRealTimeDropped", urgentDropped, 32);
         if (auto *depths = OSData::withBytes(transmitDepthBins, sizeof(transmitDepthBins))) {
             setProperty("ItlwmAWDLTxDepthBins", depths);
             depths->release();
         }
     }
     const bool llwMore = companionLLW ? companionLLW->serviceTransmit() : false;
-    return transmitQueued || parkedQueued || transmitDoneCount || llwMore;
+    return transmitQueued || urgentQueued || parkedQueued || transmitDoneCount || llwMore;
 }
 
 UInt32 ItlAWDLInterface::rejectTransmit(OSObject *owner, IOSkywalkTxSubmissionQueue*,
@@ -1744,8 +1805,8 @@ void ItlAWDLInterface::releaseNetworkResources()
         }, this);
     else
         dataTransmitEnabled = false;
-    transmitQueued = 0;
-    transmitHead = 0;
+    transmitQueued = urgentQueued = 0;
+    transmitHead = urgentHead = 0;
     // The held peer's copies go with the queue they came from.
     parkedQueued = 0;
     parkedHead = 0;
@@ -1864,6 +1925,11 @@ void ItlAWDLInterface::free()
         IOFree(transmitFrames, transmitFramesBytes);
         transmitFrames = nullptr;
         transmitFramesBytes = 0;
+    }
+    if (urgentFrames) {
+        IOFree(urgentFrames, sizeof(TransmitFrame) * urgentFrameCount);
+        urgentFrames = nullptr;
+        urgentQueued = 0;
     }
     if (parkedFrames) {
         IOFree(parkedFrames, sizeof(TransmitFrame) * parkedFrameCount);
@@ -2082,6 +2148,17 @@ IOReturn ItlAWDLInterface::initializeNetwork(IO80211Controller *controller,
         transmitFrames = static_cast<TransmitFrame *>(IOMalloc(sizeof(TransmitFrame) * transmitFrameCount));
         if (transmitFrames)
             transmitFramesBytes = sizeof(TransmitFrame) * transmitFrameCount;
+        // The real-time queue, unless -itlawdlnortprio; without it every packet goes through the one above, as before.
+        if (urgentFrames) {
+            IOFree(urgentFrames, sizeof(TransmitFrame) * urgentFrameCount);
+            urgentFrames = nullptr;
+        }
+        urgentQueued = urgentHead = 0;
+        urgentFrameCount = min(transmitFrameCount, urgentFrameMax);
+        int noRealTime = 0;
+        if (transmitFrames && !PE_parse_boot_argn("-itlawdlnortprio", &noRealTime, sizeof(noRealTime)))
+            urgentFrames = static_cast<TransmitFrame *>(IOMalloc(sizeof(TransmitFrame) * urgentFrameCount));
+        setProperty("ItlwmAWDLTxRealTimeFrames", urgentFrames ? urgentFrameCount : 0, 32);
         // Room to park as many frames as the FIFO holds, up to parkedFrameMax. Without it a held frame waits at
         // the head as before.
         if (parkedFrames) {

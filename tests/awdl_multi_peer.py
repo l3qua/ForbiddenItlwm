@@ -39,6 +39,7 @@ bodies = "\n".join([
     method("bool ItlIwx::\nawdlBaAskPass("),
     method("bool ItlIwx::\nawdlCoexBaTxPeer("),
     static("static inline bool awdlCoexLlwTrafficActive(uint64_t nowUS)"),
+    static("static bool awdlRealTimePeer(const uint8_t *peer)"),
     static("static bool awdlPeerGateClosed(ItlAWDL::PeerSlot &p, uint64_t now)"),
     method("void ItlIwx::\nawdlCoexPeerPauseStep("),
 ])
@@ -54,6 +55,7 @@ program = r'''
 #include <AWDLObservation.hpp>
 #include <AWDLBlockAck.hpp>
 #include <AWDLPeerSlot.hpp>
+#include <AWDLRealTime.hpp>
 #include <AWDLCacheStations.hpp>
 #include <AWDLBaTxRules.hpp>
 #define htole16(x) (x)
@@ -106,6 +108,9 @@ static uint32_t awdlPeerTxQueues, awdlPeerGateHolds, awdlPeerGateForced, awdlPee
     awdlCoexResumeRetirements;
 static bool awdlCoexBaPeerPauseEnabled = true, awdlCoexMovePending, awdlCoexTxHalted, awdlCoexGate = true;
 static bool awdlCoexRtGate;
+static ItlAWDL::RealTimePeers awdlRealTimePeers;
+static bool awdlNoRealTime;
+static uint32_t awdlRealTimeGateOpen;
 static volatile uint64_t awdlCoexLlwUntilUS;
 static uint32_t awdlCoexRtGateBypass;
 // Step 2b (-itlschedsecondtx) is off here: no peer is ever on a visited second channel.
@@ -501,6 +506,41 @@ int main() {
         assert(!awdlPeerGateClosed(d, clockUS) && awdlCoexRtGateBypass == 1);
         awdlCoexRtGate = false;
         awdlCoexLlwUntilUS = 0;
+        {
+            // A peer with a real-time session (Sidecar, Universal Control) isn't taken for dozing, but away is away.
+            ItlAWDL::TrafficRegistration session = {};
+            memcpy(session.peer, d.addr, 6);
+            session.service = 1;
+            session.active = true;
+            assert(awdlRealTimePeers.apply(session) && awdlPeerGateClosed(d, clockUS) && !awdlRealTimeGateOpen);
+            session.active = false;
+            assert(awdlRealTimePeers.apply(session));
+            const auto keep = d.schedule;
+            const uint64_t keepRx = d.scheduleRxUS;
+            unsigned present = 0;
+            for (auto &channel : d.schedule.channels)
+                if (channel == d.schedule.ourChannel && ++present > 2)
+                    channel = uint8_t(d.schedule.ourChannel + 4);
+            d.scheduleRxUS = 0;
+            using Gate = ItlAWDL::PeerSchedule::SendGate;
+            uint64_t doze = 0;
+            for (uint64_t t = clockUS; t < clockUS + 2000000 && !doze; t += 1000)
+                if (d.schedule.sendGate(t, true, kAwdlGateAwWindowUS) == Gate::Doze) doze = t;
+            assert(doze);
+            d.gateSinceUS = 0;
+            assert(awdlPeerGateClosed(d, doze));
+            session.active = true;
+            assert(awdlRealTimePeers.apply(session));
+            assert(!awdlPeerGateClosed(d, doze) && awdlRealTimeGateOpen == 1);
+            awdlNoRealTime = true;                                          // -itlawdlnortprio
+            assert(awdlPeerGateClosed(d, doze));
+            awdlNoRealTime = false;
+            awdlRealTimePeers.clear();
+            assert(awdlPeerGateClosed(d, doze));
+            d.schedule = keep;
+            d.scheduleRxUS = keepRx;
+            d.gateSinceUS = 0;
+        }
         d.scheduleToken = awdlCoexToken + 1;                                // a schedule from another listener
         assert(!awdlPeerGateClosed(d, clockUS));
         hardware.txq[6].queued = 0;

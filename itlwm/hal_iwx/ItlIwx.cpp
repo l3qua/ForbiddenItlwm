@@ -159,6 +159,7 @@ extern bool itlAWDLDefaults();
 #include <AWDLServiceMerge.hpp>
 #include <AWDLSameChannelProbe.hpp>
 #include <AWDLRtgShare.hpp>
+#include <AWDLRealTime.hpp>
 #include <AWDLTimeline.hpp>
 #include <kern/clock.h>
 
@@ -7400,6 +7401,34 @@ void itlAWDLTouchLlwTraffic()
     if (want > __atomic_load_n(&awdlCoexLlwUntilUS, __ATOMIC_RELAXED))
         __atomic_store_n(&awdlCoexLlwUntilUS, want, __ATOMIC_RELAXED);
 }
+// Peers with a real-time session now (Sidecar, Universal Control, Continuity Camera, AirPlay), as macOS reports them
+// (setAWDL_PEER_TRAFFIC_REGISTRATION). Such a peer is never taken for dozing, so the send gate doesn't hold its frames
+// for the start of an AW; its own schedule still decides when it is away. -itlawdlnortprio turns this off.
+static ItlAWDL::RealTimePeers awdlRealTimePeers;
+static bool awdlNoRealTime;
+static volatile uint32_t awdlRealTimeStarts, awdlRealTimeEnds, awdlRealTimeOther, awdlRealTimeLast;
+static uint32_t awdlRealTimeGateOpen;
+void itlAWDLTrafficRegistration(const ItlAWDL::TrafficRegistration &r)
+{
+    if (!r.service) {
+        OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&awdlRealTimeOther));
+        return;
+    }
+    OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(r.active ? &awdlRealTimeStarts : &awdlRealTimeEnds));
+    awdlRealTimeLast = uint32_t(r.service) << 24 | uint32_t(r.active) << 16 | uint32_t(r.peer[4]) << 8 | r.peer[5];
+    (void)awdlRealTimePeers.apply(r);
+}
+void itlAWDLTrafficRegistrationClear()
+{
+    awdlRealTimePeers.clear();
+}
+static bool awdlRealTimePeer(const uint8_t *peer)
+{
+    return !awdlNoRealTime && awdlRealTimePeers.contains(peer);
+}
+// Unicast data frames to this Mac by TID, the last entry for frames without one: what the listener received, before
+// any check. Universal Control's peer opens a receive session on TID 1 (#120) and Continuity Camera's video uses 7.
+static uint32_t awdlCoexDataRxTid[9];
 // The pending sync frame carries macOS's unicast MI (the only sync frame addressed to one peer). Its firmware TX
 // status goes back to IO80211 as data-path event 0x45 (AirportItlwmV2.cpp, itlAWDLUmiTxResult): acked only when
 // the firmware reported this frame itself as sent; a timeout, flush, restart or failed submit reports not acked.
@@ -7879,9 +7908,12 @@ static bool awdlPeerGateClosed(ItlAWDL::PeerSlot &p, uint64_t now)
         p.gateKind = 0;
         return false;
     }
-    const bool dozing = p.schedule.presentEntries() <= ItlAWDL::kPeerDozeMaxEntries &&
+    const bool quiet = p.schedule.presentEntries() <= ItlAWDL::kPeerDozeMaxEntries &&
         (!p.scheduleRxUS || now - p.scheduleRxUS > kAwdlGateAwakeUS);
+    const bool dozing = quiet && !awdlRealTimePeer(p.addr);
     const auto gate = p.schedule.sendGate(now, dozing, kAwdlGateAwWindowUS);
+    awdlRealTimeGateOpen += quiet && !dozing &&
+        p.schedule.sendGate(now, true, kAwdlGateAwWindowUS) == ItlAWDL::PeerSchedule::SendGate::Doze;
     if (gate == ItlAWDL::PeerSchedule::SendGate::Open) {
         p.gateSinceUS = 0;
         p.gateKind = 0;
@@ -8850,6 +8882,20 @@ static void awdlCoexPublish()
             root->setProperty("ITLAWDLCoexLowLatency", awdlCoexLowLatency);
             root->setProperty("ITLAWDLCoexLowLatencyResult", awdlCoexLowLatencyResult, 32);
             root->setProperty("ITLAWDLCoexRtGate", awdlCoexRtGate);
+            {
+                // now: sessions open; last: service number (AWDLRealTime.hpp), start or end, the peer's last two bytes
+                char rt[176];
+                const uint32_t last = awdlRealTimeLast;
+                snprintf(rt, sizeof(rt), "%s; now %u; starts %u, ends %u, other services %u; last %u %s %02x:%02x; "
+                         "gate opened %u", awdlNoRealTime ? "off" : "on", awdlRealTimePeers.count(), awdlRealTimeStarts,
+                         awdlRealTimeEnds, awdlRealTimeOther, last >> 24, last ? (last >> 16 & 1 ? "start" : "end") : "-",
+                         last >> 8 & 0xff, last & 0xff, awdlRealTimeGateOpen);
+                root->setProperty("ITLAWDLRealTime", rt);
+                const uint32_t (&t)[9] = awdlCoexDataRxTid;
+                snprintf(rt, sizeof(rt), "0:%u 1:%u 2:%u 3:%u 4:%u 5:%u 6:%u 7:%u none:%u",
+                         t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8]);
+                root->setProperty("ITLAWDLCoexDataRxTids", rt);
+            }
             root->setProperty("ITLAWDLCoexRtGateBypass", awdlCoexRtGateBypass, 32);
             root->setProperty("ITLAWDLCoexRtGateVo", awdlCoexRtGateVo, 32);
             root->setProperty("ITLAWDLSchedRtNoCh6", awdlCoexRtNoCh6);
@@ -10509,6 +10555,10 @@ awdlCoexTxTask(void *arg)
         if (awdlCoexRtGate && running && awdlCoexGeneration == sc->sc_generation && awdlCoexData &&
             awdlCoexLlwTrafficActive(timerNowUS))
             nextMS = 1;  // -itlawdlrtgate: 1 ms pump cadence while llw0 traffic flows.
+        // A real-time session: its first packet after a pause (a pointer that starts to move) mustn't wait 20 ms.
+        if (running && awdlCoexGeneration == sc->sc_generation && awdlCoexData && !awdlNoRealTime &&
+            awdlRealTimePeers.count())
+            nextMS = MIN(nextMS, dataActive ? 1U : 4U);
         if (running && awdlCoexGeneration == sc->sc_generation && awdlCoexData && awdlAwSync &&
             !dataActive && awdlCoexScheduleCurrent()) {
             // Wake for the phone's next AW on our channel, not just every 20 ms.
@@ -10710,9 +10760,12 @@ awdlCoexDataPump(struct iwx_softc *sc, unsigned budget)
     const bool rtGateActive = awdlCoexRtGate && awdlCoexLlwTrafficActive(awdlUptimeUS());
     if (awdlCoexGate && !aggregate && !away && !schedPeerOwnSlot && !rtGateActive && awdlCoexScheduleCurrent()) {
         const uint64_t gateNowUS = awdlUptimeUS();
-        const bool dozing = awdlCoexPeerSchedule.presentEntries() <= ItlAWDL::kPeerDozeMaxEntries &&
+        const bool quiet = awdlCoexPeerSchedule.presentEntries() <= ItlAWDL::kPeerDozeMaxEntries &&
             (!awdlCoexSchedPeerRxUS || gateNowUS - awdlCoexSchedPeerRxUS > kAwdlGateAwakeUS);
+        const bool dozing = quiet && !awdlRealTimePeer(awdlCoexSchedPeer);
         const auto gate = awdlCoexPeerSchedule.sendGate(gateNowUS, dozing, kAwdlGateAwWindowUS);
+        awdlRealTimeGateOpen += quiet && !dozing &&
+            awdlCoexPeerSchedule.sendGate(gateNowUS, true, kAwdlGateAwWindowUS) == ItlAWDL::PeerSchedule::SendGate::Doze;
         if (gate == ItlAWDL::PeerSchedule::SendGate::Open) {
             awdlCoexGateSinceUS = 0;
             awdlCoexGateKind = 0;
@@ -13653,6 +13706,8 @@ iwx_rx_frame(struct iwx_softc *sc, mbuf_t m, int chanidx,
             // layout, four bytes after the frame, so it gets a copy with them zeroed.
             const size_t dataLen = mbuf_len(m);
             ++((cf[4] & 1) ? awdlCoexDataRxGroup : awdlCoexDataRxUcast);
+            if (dataLen >= 24 && awdlCoexAddrKnown && ItlAWDL::sameAddress(cf + 4, awdlCoexAddr))
+                ++awdlCoexDataRxTid[(cf[0] & 0xf0) == 0x80 && dataLen >= 26 && (cf[24] & 0x0f) < 8 ? cf[24] & 7 : 8];
             if (!(cf[4] & 1)) {
                 awdlMldNoteData();
                 if (cf[1] & 0x08)
@@ -29694,6 +29749,7 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         awdlCoexOverlap80 = PE_parse_boot_argn("-itlawdloverlap80", &dummy, sizeof(dummy));
         awdlCoexNoSearch6 = itlResFlag("-itlawdlnosearch6", kItlResWork);
         awdlCoexRtgShareOff = PE_parse_boot_argn("-itlawdlnortgshare", &dummy, sizeof(dummy));
+        awdlNoRealTime = PE_parse_boot_argn("-itlawdlnortprio", &dummy, sizeof(dummy));
         awdlCoexRtGate = PE_parse_boot_argn("-itlawdlrtgate", &dummy, sizeof(dummy));
         awdlCoexRtNoCh6 = PE_parse_boot_argn("-itlawdlrtnoch6", &dummy, sizeof(dummy));
         awdlSchedSp = itlResFlag("-itlschedsp", kItlResWork);

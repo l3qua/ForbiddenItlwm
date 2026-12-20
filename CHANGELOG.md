@@ -4,6 +4,12 @@
 
 ## Unreleased
 
+**Sidecar & Universal Control over Wi-Fi** (not tested with an iPad or a second Mac yet)
+- **Real-time packets have their own send queue** ([#42](https://github.com/retropineaple/ForbiddenItlwm/issues/42), [#120](https://github.com/retropineaple/ForbiddenItlwm/issues/120), [#181](https://github.com/retropineaple/ForbiddenItlwm/issues/181)): everything from `llw0`, and `awdl0` packets that macOS marks as video or voice (Universal Control's event stream), now leave before bulk data. Until now all AWDL traffic waited in one queue. `ItlwmAWDLTxRealTime`, `ItlwmAWDLTxRealTimePeak` and `ItlwmAWDLTxRealTimeDropped` count them.
+- **The driver reads macOS's AWDL traffic registration** instead of only acknowledging it. While macOS reports a real-time session with a device (Sidecar, Universal Control, Continuity Camera, AirPlay), the send gate no longer treats that device as dozing, and the first packet after a pause goes out within about 4 ms instead of up to 20. The device's own schedule still decides when it is away. `ITLAWDLRealTime` shows the sessions.
+- `-itlawdlnortprio` turns both off, for comparison.
+- **Diagnostics:** `ITLAWDLCoexDataRxTids` counts the data frames received on each 802.11 TID. Universal Control's iPad opens a receive session on TID 1 and nothing was seen arriving on it (#120).
+
 **AirDrop & Wi-Fi**
 - **New opt-in flag `-itlwmamsdutx`** ([#152](https://github.com/retropineaple/ForbiddenItlwm/issues/152)): packs up to 8 packets into one frame when the Mac sends over normal Wi-Fi, when the access point and the card's firmware allow it. Off by default; AirDrop is not affected. On Tahoe and Sequoia each Wi-Fi send queue then takes about 3 MB of the driver's 32 MB instead of 1 MB, so a queue gets the larger buffers only while 12 MB stays free after it, and the normal ones otherwise (`mapBudget` in `ITLBssAmsduTx` counts those). The first test build posted in #152 doesn't have this limit.
 - **Diagnostics:** `tw` and `tr` in `tools/compat/awdl_timeline.sh` now show the width and rate AirDrop frames were sent at, from the card's block-ack reports. They came from the firmware's rate notices, which could still say 20 MHz while frames went out at 80.

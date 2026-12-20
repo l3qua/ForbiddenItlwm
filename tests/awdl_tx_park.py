@@ -1,4 +1,5 @@
-"""The real popTransmit with its queues mocked: frames held for one peer wait in their order while others go."""
+"""The real popTransmit with its queues mocked: frames held for one peer wait in their order while others go, and
+real-time packets pass bulk data."""
 from pathlib import Path
 import subprocess, tempfile
 root = Path(__file__).resolve().parents[1]
@@ -10,6 +11,7 @@ program = r'''
 #include <AWDLPeerProbe.hpp>
 #include <AWDLObservation.hpp>
 #include <AWDLTxPass.hpp>
+#include <AWDLRealTime.hpp>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -25,7 +27,12 @@ struct ItlAWDLInterface {
     unsigned parkedHead = 0, parkedQueued = 0, parkedPeak = 0, transmitParked = 0, transmitPassed = 0;
     uint8_t parkedPeer[6] = {};
     static constexpr unsigned parkedPeerMax = 3;   // small, so the table-full case is reachable
-    struct ParkedPeer { uint8_t addr[6]; uint16_t first, last; uint32_t count; };
+    static constexpr uint16_t kNoFrame = 0xffff;
+    struct ParkedPeer { uint8_t addr[6]; uint16_t first, last, lastUrgent; uint32_t count; };
+    TransmitFrame urgentStore[4];
+    TransmitFrame *urgentFrames = urgentStore;
+    unsigned urgentFrameCount = 4, urgentHead = 0, urgentQueued = 0, urgentPeak = 0, urgentAccepted = 0, urgentDropped = 0;
+    bool queueTransmit(const uint8_t *bytes, size_t length, bool lowLatency);
     ParkedPeer parkedPeerTable[parkedPeerMax] = {};
     unsigned parkedPeerCount = 0, parkedUsed = 0, parkedTableFull = 0;
     uint32_t parkedSerial = 0;
@@ -36,21 +43,24 @@ struct ItlAWDLInterface {
                      const ItlAWDL::TxPassList *pass = nullptr, const ItlAWDL::TxPassList *holdList = nullptr);
     bool popTransmitFor(uint8_t *, size_t, size_t *, const uint8_t *destination, size_t maxLength);
     // An IPv6 frame from us to `to`, `size` bytes of payload, its id in the payload.
-    void push(const uint8_t *to, uint8_t id, size_t size) {
-        assert(transmitQueued < transmitFrameCount);
-        auto &f = transmitFrames[(transmitHead + transmitQueued++) % transmitFrameCount];
-        f.lowLatency = 0;
+    void push(const uint8_t *to, uint8_t id, size_t size) { assert(offer(to, id, size, 0, false)); }
+    // The same with an IPv6 traffic class, or from llw0; whether the queue had room.
+    bool offer(const uint8_t *to, uint8_t id, size_t size, uint8_t trafficClass, bool llw) {
+        struct { uint8_t bytes[1514]; uint16_t length; } f;
         memset(f.bytes, 0, sizeof(f.bytes));
         memcpy(f.bytes, to, 6); memcpy(f.bytes + 6, localFrameAddress, 6);
         f.bytes[12] = 0x86; f.bytes[13] = 0xdd;
         uint8_t *ip = f.bytes + 14;
-        ip[0] = 0x60; ip[4] = uint8_t(size >> 8); ip[5] = uint8_t(size); ip[6] = 17; ip[7] = 64;
+        ip[0] = uint8_t(0x60 | trafficClass >> 4); ip[1] = uint8_t(trafficClass << 4); ip[4] = uint8_t(size >> 8); ip[5] = uint8_t(size); ip[6] = 17; ip[7] = 64;
         ip[8] = 0xfe; ip[9] = 0x80; ip[24] = 0xfe; ip[25] = 0x80;
         memcpy(ip + 40, "PARK", 4); ip[44] = id;
         f.length = uint16_t(14 + 40 + size);
+        return queueTransmit(f.bytes, f.length, llw);
     }
 };
 '''
+q = source.index('bool ItlAWDLInterface::queueTransmit(')
+program += source[q:source.index('\nbool ItlAWDLInterface::enqueueLowLatencyTransmit(', q)] + '\n'
 program += source[a:b]
 program += r'''
 static const uint8_t P[6] = {6, 1, 1, 1, 1, 1}, Q[6] = {6, 2, 2, 2, 2, 2}, G[6] = {0x33, 0x33, 0, 0, 0, 1};
@@ -237,6 +247,61 @@ int main() {
         assert(pop(t, nullptr, false, nullptr, nullptr, &full) == 6 && pop(t, nullptr, false, nullptr, nullptr, &full) == 7);
         assert(pop(t, nullptr, false, nullptr, nullptr, &full) == -1 && t.parkedQueued == 3);   // 1, 3 (short), 5
         assert(pop(t, nullptr) == 1 && pop(t, nullptr) == 3 && pop(t, nullptr) == 5 && pop(t, nullptr) == -1);
+    }
+    {   // Real-time packets (llw0's, and awdl0's with a video or voice class) pass bulk data, each kind in its order.
+        ItlAWDLInterface t;
+        t.push(P, 1, 1300); t.push(P, 2, 1300);
+        assert(t.offer(P, 3, 100, 0xc0, false) && t.offer(Q, 4, 1300, 0, true));
+        size_t w = 0;
+        assert(!t.popTransmitFor(out, sizeof(out), &w, Q, 2000));   // P's real-time frame is next
+        assert(t.popTransmitFor(out, sizeof(out), &w, P, 2000) && t.urgentQueued == 1 && t.transmitQueued == 2);
+        assert(pop(t, nullptr) == 4 && pop(t, nullptr) == 1 && pop(t, nullptr) == 2 && pop(t, nullptr) == -1);
+        assert(t.urgentAccepted == 2 && t.urgentPeak == 2);
+    }
+    {   // P held with bulk parked: its real-time frames park ahead of the bulk, in order, and leave first.
+        ItlAWDLInterface t; t.parkedFrameCount = 8;
+        t.push(P, 1, 1300); t.push(P, 2, 1300);
+        assert(pop(t, P, true) == -1 && t.parkedQueued == 2);
+        assert(t.offer(P, 3, 100, 0xc0, false) && t.offer(P, 4, 100, 0xc0, false) && t.offer(Q, 5, 100, 0xc0, false));
+        t.push(P, 6, 100);
+        assert(pop(t, P, true) == 5 && pop(t, P, true) == -1 && t.parkedQueued == 5);
+        assert(t.offer(P, 7, 100, 0xc0, false));
+        assert(pop(t, P, true) == -1 && t.parkedQueued == 6);
+        assert(pop(t, nullptr) == 3);
+        assert(t.offer(P, 8, 100, 0xc0, false));    // behind its parked real-time frames, ahead of its parked bulk
+        assert(pop(t, nullptr) == 4 && pop(t, nullptr) == 7 && pop(t, nullptr) == 8);
+        assert(pop(t, nullptr) == 1 && pop(t, nullptr) == 2 && pop(t, nullptr) == 6 && pop(t, nullptr) == -1);
+        assert(!t.parkedQueued && !t.parkedUsed && !t.parkedPeerCount && !t.transmitDropped);
+    }
+    {   // Only real-time frames parked, then bulk behind them: the list's end stays right.
+        ItlAWDLInterface t; t.parkedFrameCount = 8;
+        assert(t.offer(P, 1, 100, 0xc0, false));
+        assert(pop(t, P, true) == -1);
+        t.push(P, 2, 100);
+        assert(pop(t, P, true) == -1);
+        assert(t.offer(P, 3, 100, 0xc0, false));
+        assert(pop(t, P, true) == -1);
+        t.push(P, 4, 100);
+        assert(pop(t, P, true) == -1 && t.parkedQueued == 4);
+        assert(pop(t, nullptr) == 1 && pop(t, nullptr) == 3 && pop(t, nullptr) == 2 && pop(t, nullptr) == 4);
+        assert(pop(t, nullptr) == -1 && !t.parkedUsed);
+    }
+    {   // A held real-time frame with no room to park doesn't stop parked or bulk frames of other peers.
+        ItlAWDLInterface t;
+        for (uint8_t i = 1; i <= 4; ++i) t.push(Q, i, 1300);
+        assert(pop(t, Q, true) == -1 && t.parkedQueued == 4);
+        assert(t.offer(P, 5, 100, 0xc0, false));
+        assert(pop(t, P, true) == 1 && pop(t, P, true) == 2);
+        assert(pop(t, nullptr) == 5 && pop(t, nullptr) == 3 && pop(t, nullptr) == 4 && pop(t, nullptr) == -1);
+    }
+    {   // A full real-time queue refuses, the bulk one is unaffected; without it everything is one queue, as before.
+        ItlAWDLInterface t;
+        for (uint8_t i = 1; i <= 4; ++i) assert(t.offer(P, i, 100, 0, true));
+        assert(!t.offer(P, 5, 100, 0, true) && t.urgentDropped == 1 && t.offer(P, 6, 100, 0, false));
+        for (int i : {1, 2, 3, 4, 6}) assert(pop(t, nullptr) == i);
+        ItlAWDLInterface u; u.urgentFrames = nullptr;
+        u.push(P, 1, 100);
+        assert(u.offer(P, 2, 100, 0xc0, false) && pop(u, nullptr) == 1 && pop(u, nullptr) == 2);
     }
     puts("held peer's frames parked in order, others pass; A-MSDU next-frame take: passed (host mocks only)");
 }

@@ -6,6 +6,7 @@
 #include "AWDLRequestedValue.hpp"
 #include "AWDLInactiveProtocol.hpp"
 #include <AWDLTxPass.hpp>
+#include <AWDLRealTime.hpp>
 #include <AWDLPeerCache.hpp>
 #if defined(ITL_VENTURA)
 #include <AWDLPeerRssiLog.hpp>
@@ -60,7 +61,7 @@ public:
     // nothing changes: no frame is taken to be put back.
     bool popTransmitFor(uint8_t *, size_t, size_t *, const uint8_t *destination, size_t maxLength);
     // Frames macOS has queued that the driver hasn't taken yet.
-    unsigned queuedTransmit() const { return transmitQueued + parkedQueued; }
+    unsigned queuedTransmit() const { return transmitQueued + urgentQueued + parkedQueued; }
     unsigned heldShortTransmit() const { return transmitHeldShort; }
     bool enqueueLowLatencyTransmit(const uint8_t *bytes, size_t length);
     bool hasCompanionLLW() const { return companionLLW != nullptr; }
@@ -207,6 +208,13 @@ private:
     // can change (audit D03).
     size_t transmitFramesBytes = 0;
     unsigned transmitHead = 0, transmitQueued = 0, transmitDropped = 0, transmitAccepted = 0;
+    // Real-time packets (llw0's, and awdl0's in the video and voice classes) have their own queue, sent before the one
+    // above (AWDLRealTime.hpp).
+    static constexpr unsigned urgentFrameMax = 1024;
+    unsigned urgentFrameCount = 0;
+    TransmitFrame *urgentFrames = nullptr;
+    unsigned urgentHead = 0, urgentQueued = 0, urgentPeak = 0, urgentAccepted = 0, urgentDropped = 0;
+    bool queueTransmit(const uint8_t *bytes, size_t length, bool lowLatency);
     unsigned transmitHeldShort = 0;  // Short frames kept in order behind a paused or full aggregate queue.
     unsigned transmitPopped = 0, transmitHeldMark = 0;
     IOSkywalkPacket *transmitDone[transmitFrameCapacity] = {};
@@ -229,7 +237,9 @@ private:
     // middle leaves an empty slot (length 0) that is reused once the ring's head passes it. parkedUsed counts the
     // ring's slots in use, empty ones included; parkedQueued counts frames.
     static constexpr unsigned parkedPeerMax = 12;
-    struct ParkedPeer { uint8_t addr[6]; uint16_t first, last; uint32_t count; };
+    // Real-time frames come first in a peer's list; lastUrgent is the last of them, kNoFrame without any.
+    static constexpr uint16_t kNoFrame = 0xffff;
+    struct ParkedPeer { uint8_t addr[6]; uint16_t first, last, lastUrgent; uint32_t count; };
     ParkedPeer parkedPeerTable[parkedPeerMax] = {};
     unsigned parkedPeerCount = 0, parkedUsed = 0, parkedTableFull = 0;
     uint32_t parkedSerial = 0;
