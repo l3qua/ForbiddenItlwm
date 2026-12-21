@@ -137,18 +137,19 @@ attach(IOPCIDevice *device)
     }
     const bool awdlForceRequested = PE_parse_boot_argn("-itlawdliwmforce", &argument, sizeof(argument));
     if (awdlForceRequested || PE_parse_boot_argn("-itlawdliwm", &argument, sizeof(argument))) {
-        const bool targetMatch = ItlIwmAWDL::target(device->configRead16(kIOPCIConfigVendorID),
+        const auto profile = ItlIwmAWDL::profile(device->configRead16(kIOPCIConfigVendorID),
             device->configRead16(kIOPCIConfigDeviceID), device->configRead16(kIOPCIConfigSubSystemVendorID),
             device->configRead16(kIOPCIConfigSubSystemID));
-        const bool firmwareMatch = com.sc_fwname && !strcmp(com.sc_fwname, "iwm-9000-46") &&
-            com.sc_fwver && !strcmp(com.sc_fwver, "46.4e1ceb39.0");
-        const bool requiredFirmwareCaps = com.sc_mqrx_supported &&
-            isset(com.sc_enabled_capa, IWM_UCODE_TLV_CAPA_DQA_SUPPORT);
+        const bool targetMatch = profile != ItlIwmAWDL::Profile::Unsupported;
+        const bool firmwareMatch = ItlIwmAWDL::firmwareMatches(profile, com.sc_fwname, com.sc_fwver);
+        const bool requiredFirmwareCaps = ItlIwmAWDL::capabilitiesMatch(profile,
+            com.sc_device_family == IWM_DEVICE_FAMILY_8000, com.sc_mqrx_supported,
+            isset(com.sc_enabled_capa, IWM_UCODE_TLV_CAPA_DQA_SUPPORT));
         awdlForceMode = awdlForceRequested;
         awdlDeviceMatch = targetMatch;
         awdlFirmwareMatch = firmwareMatch;
         // Force mode bypasses the hardware and firmware compatibility allowlist,
-        // including the MQ-RX/DQA capability gate. This is intentionally unsafe:
+        // including the RX path/DQA capability gate. This is intentionally unsafe:
         // incompatible firmware may reject a command or restart. The iwm backend
         // and its software queue remain required because the implementation uses them.
         if (!awdlForceRequested && (!targetMatch || !firmwareMatch || !requiredFirmwareCaps)) {
