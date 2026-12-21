@@ -50,6 +50,20 @@ For the bounded ten-minute transmit experiment, add `-itlawdliwmroctx` as well a
 - Off-channel unicast data uses four firmware retries with an 8 ms lifetime, checked against the AWDL slot and ROC window before submission. Other ROC frames keep a 2 ms lifetime. `ITLAWDLCoexRocTxLastRawStatus` and `RocTxLastTryCount` expose the firmware response bits and retry count alongside the decoded status.
 - Keep the Apple peer off the laptop's AP if possible, with its Wi-Fi and Bluetooth radios on, to distinguish AWDL from infrastructure transfers. Send one tiny disposable file each way and verify the files arrived. Compare `netstat -n -b -I awdl0` and the I/O Registry before and after each direction. A matching TX completion alone does not prove transfer. `ITLAWDLCoexRocTxDataAcked` counts successful unicast data acknowledgments, `RocTxDone` counts completions without a proven ACK, and `RocTxMissedSlots` counts skipped slots. `RocTxLost` should remain zero. If Wi-Fi drops or a command fault occurs, use the normal EFI to recover and capture these counters before trying the experiment again.
 
+## Shared binary validation
+
+One Tahoe 26.7.4 (25G429) build ran on both profiles above without force.
+The same executable selected legacy RX on AC 8260 and MQ RX on AC 9461.
+Both laptops retained their own Bluetooth setup. Wi-Fi, Bluetooth power,
+peer discovery and first-attempt 1 MiB Finder AirDrop in each direction
+passed on channel 48. Both receipts matched SHA-256, with paired
+`awdl0` traffic and completion records. Neither laptop lost a sampled
+gateway reply during the transfers.
+
+AC 9560 was not tested here. Its upstream force-only path is unchanged.
+Unknown profiles remain blocked by default. The existing explicit force
+override bypasses these checks. No iwx hardware was tested.
+
 ## AC 8260 hardware results
 
 One laptop on Tahoe 26.7.4 (25G429) used channel 48 at 80 MHz with
