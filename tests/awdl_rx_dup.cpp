@@ -45,12 +45,25 @@ int main() {
         (void)t.stateFor(a);                                                   // a is now the newest
         const uint8_t c[6] = {2, 0, 0, 0, 0, 3};
         Dup *sc = t.stateFor(c);                                               // replaces b
-        assert(t.replaced == 1 && sc->last_seq[0] == 0);
+        assert(t.replaced == 1 && sc->last_seq[0] == 0xffffU);
         assert(t.stateFor(a) == sa && sa->last_seq[0] == 99);                  // a kept its record
         Dup *sb = t.stateFor(b);                                               // b comes back clear, replacing c
-        assert(sb->last_seq[0] == 0 && t.replaced == 2);
+        assert(sb->last_seq[0] == 0xffffU && t.replaced == 2);
         t.clear();
-        assert(t.stateFor(a)->last_seq[0] == 0);
+        assert(t.stateFor(a)->last_seq[0] == 0xffffU);
+        cases += 4;
+    }
+    {
+        // A peer's first frame on a TID can carry sequence 0 with the retry bit set (original lost).
+        // Fresh, evicted, and cleared records must accept it instead of matching zero-initialized state.
+        TransmitterStates<Dup, 2> t;
+        assert(!duplicate(t.stateFor(a), 0, 0, true));
+        assert(duplicate(t.stateFor(a), 0, 0, true));
+        (void)t.stateFor(b);
+        const uint8_t c[6] = {2, 0, 0, 0, 0, 3};
+        assert(!duplicate(t.stateFor(c), 0, 0, true));                         // evicted a
+        t.clear();
+        assert(!duplicate(t.stateFor(a), 0, 0, true));                         // cleared table
         cases += 4;
     }
     printf("AWDL rx duplicate state: %u cases passed (host only)\n", cases);
