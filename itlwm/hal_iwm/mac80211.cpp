@@ -124,6 +124,7 @@
 #include <IOKit/IOCommandGate.h>
 #include <net80211/ieee80211_priv.h>
 #include "rs.h"
+#include <FirmwareStart.hpp>
 
 #ifdef IWM_DEBUG
 int iwm_debug = 1;
@@ -4490,14 +4491,25 @@ iwm_preinit(struct iwm_softc *sc)
         return 0;
     }
     
-    err = iwm_start_hw(sc);
-    if (err) {
-        XYLog("%s: could not initialize hardware\n", DEVNAME(sc));
-        return err;
+    const int generation = sc->sc_generation;
+    for (unsigned tries = 1;; ++tries) {
+        err = iwm_start_hw(sc);
+        if (err) {
+            XYLog("%s: could not initialize hardware\n", DEVNAME(sc));
+            return err;
+        }
+        
+        err = iwm_run_init_mvm_ucode(sc, 1);
+        iwm_stop_device(sc);
+        if (err) {
+            // On the PCI device, which stays in the registry when the attach fails.
+            XYLog("%s: firmware start %u failed, error %d\n", DEVNAME(sc), tries, err);
+            sc->sc_pcitag->setProperty("ItlwmFirmwareStartFailures", tries, 32);
+            sc->sc_pcitag->setProperty("ItlwmFirmwareStartError", uint32_t(err), 32);
+        }
+        if (!FirmwareStart::tryAgain(err, tries, generation != sc->sc_generation))
+            break;
     }
-    
-    err = iwm_run_init_mvm_ucode(sc, 1);
-    iwm_stop_device(sc);
     if (err)
         return err;
     

@@ -162,6 +162,7 @@ extern bool itlAWDLDefaults();
 #include <AWDLDroppedSessions.hpp>
 #include <AWDLRealTime.hpp>
 #include <AWDLTimeline.hpp>
+#include <FirmwareStart.hpp>
 #include <kern/clock.h>
 
 // The firmware station for the AWDL peer, used by -itlawdlba.
@@ -6557,7 +6558,7 @@ iwx_load_firmware(struct iwx_softc *sc)
         return err;
     }
     
-    err = iwx_wait_notification(sc, &sc->sc_uc.uc_intr, 1, 3000);
+    err = iwx_wait_notification(sc, &sc->sc_uc.uc_intr, 1, FirmwareStart::kAliveTimeoutMs);
     if (err == ENXIO)
         return err;
     if (!err && !sc->sc_uc.uc_ok)
@@ -29366,18 +29367,28 @@ iwx_preinit(struct iwx_softc *sc)
         return 0;
     }
     
-    iwx_mtl_stage(sc, "hardware-start");
-    err = iwx_start_hw(sc);
-    if (err) {
-        XYLog("%s: could not initialize hardware\n", DEVNAME(sc));
-        iwx_mtl_stage(sc, "hardware-init-failed", err);
-        return err;
+    for (unsigned tries = 1;; ++tries) {
+        iwx_mtl_stage(sc, "hardware-start");
+        err = iwx_start_hw(sc);
+        if (err) {
+            XYLog("%s: could not initialize hardware\n", DEVNAME(sc));
+            iwx_mtl_stage(sc, "hardware-init-failed", err);
+            return err;
+        }
+        
+        err = iwx_run_init_mvm_ucode(sc, 1);
+        if (generation != sc->sc_generation)
+            return ENXIO;
+        iwx_stop_device(sc);
+        if (err) {
+            // On the PCI device, which stays in the registry when the attach fails.
+            XYLog("%s: firmware start %u failed, error %d\n", DEVNAME(sc), tries, err);
+            sc->sc_pcitag->setProperty("ItlwmFirmwareStartFailures", tries, 32);
+            sc->sc_pcitag->setProperty("ItlwmFirmwareStartError", uint32_t(err), 32);
+        }
+        if (!FirmwareStart::tryAgain(err, tries, false))
+            break;
     }
-    
-    err = iwx_run_init_mvm_ucode(sc, 1);
-    if (generation != sc->sc_generation)
-        return ENXIO;
-    iwx_stop_device(sc);
     if (err)
         return err;
     
