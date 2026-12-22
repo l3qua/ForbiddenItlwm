@@ -127,6 +127,7 @@ static ieee80211_channel *awdlSchedSecondTuned;   // -itlschedsecond: reset by t
 static const char *awdlCoexMultiState;
 static ItlAWDL::PeerHandoff awdlCoexPeerHandoff;
 static ItlAWDL::CacheStations awdlCacheStations;
+static void awdlNoteDropped(const ItlAWDL::PeerSlot &) {}   // tests/awdl_multi_peer.py checks the real one
 static ItlAWDL::BaFilterState awdlCoexBaFilter;
 static uint8_t awdlCoexAddr[6], awdlCoexAddrInFirmware[6];
 static std::vector<std::string> events;

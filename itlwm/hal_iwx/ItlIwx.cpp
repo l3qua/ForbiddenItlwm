@@ -159,6 +159,7 @@ extern bool itlAWDLDefaults();
 #include <AWDLServiceMerge.hpp>
 #include <AWDLSameChannelProbe.hpp>
 #include <AWDLRtgShare.hpp>
+#include <AWDLDroppedSessions.hpp>
 #include <AWDLRealTime.hpp>
 #include <AWDLTimeline.hpp>
 #include <kern/clock.h>
@@ -7672,6 +7673,13 @@ static uint32_t awdlCoexPeerHandoffLastSlot; // diagnostic: the slot the last ha
 // Stations that follow macOS's peer cache (AWDLCacheStations.hpp). -itlawdlnocachestations: the old rules only.
 static bool awdlCacheStationsOn;
 static ItlAWDL::CacheStations awdlCacheStations;
+// Receive sessions dropped under a peer that still uses them: it is told with a DELBA (AWDLDroppedSessions.hpp).
+static ItlAWDL::DroppedSessions awdlDroppedSessions;
+// Not those the peer ended itself (a DELBA from it waits to be handled).
+static void awdlNoteDropped(const ItlAWDL::PeerSlot &p)
+{
+    awdlDroppedSessions.note(p.addr, uint8_t(p.rxTids & ~(p.rxTidTeardown & ~p.rxIdleTids)), awdlUptimeUS());
+}
 // Changes whenever a usable slot's station is added (each add bumps that slot's epoch): a handoff request is tied
 // to the slots as they were when it was heard.
 static uint32_t awdlPeerTableEpoch()
@@ -7778,7 +7786,7 @@ static bool awdlCoexAwHold;
 // B any BA action frame to us (action, from the BA peer, AWDL BSSID, gate: 1 channel valid + 2 peer known)
 // Q phone ADDBA request (token, tid)     q our answer completion (token, acked)
 // d our DELBA completion (tid, acked)    D phone DELBA (tid, 1 if it was the sender)
-// S send-BA state change (old, new)
+// S send-BA state change (old, new)     T DELBA for a session dropped here (tid, try; AWDLDroppedSessions.hpp)
 // Fields: a, b and d are 16-bit, c is 8-bit. The first 64 events of the boot are also
 // kept apart, so the first negotiation survives the ring wrapping.
 struct AwdlCoexBaEvent { uint32_t ms; char type; uint16_t a, b; uint8_t c; uint16_t d, id; };
@@ -8745,6 +8753,11 @@ static void awdlCoexPublish()
                          "cancelled %u; waiting %u expired %u", awdlCacheStationsOn ? "on" : "off", c.adds, c.deletes,
                          c.stationAdds, c.stationRemoves, c.cancels, c.wanting(), c.wantsExpired);
                 root->setProperty("ITLAWDLCacheStations", text);
+                // told: the peer acknowledged our DELBA; renewed: it opened a new session first
+                const ItlAWDL::DroppedSessions &d = awdlDroppedSessions;
+                snprintf(text, sizeof(text), "dropped %u; told %u, renewed %u, gave up %u", d.noted, d.told, d.renewed,
+                         d.gaveUp);
+                root->setProperty("ITLAWDLDroppedSessions", text);
             }
             root->setProperty("ITLAWDLCoexRateStep", uint32_t(awdlCoexRateStep), 32);
             root->setProperty("ITLAWDLCoexRateUps", awdlCoexRateUps, 32);
@@ -11189,6 +11202,7 @@ awdlCoexBaRemovePeer(struct iwx_softc *sc, ItlAWDL::PeerSlot &awdlPeer)
     awdlPeer.pause.paused = false;
     awdlPeer.resumePending = false;
     awdlPeer.bulk = ItlAWDL::PeerBulkState{};
+    awdlNoteDropped(awdlPeer);
     awdlPeer.rxTids = 0;
     awdlPeer.rxTidTeardown = 0;
     awdlPeer.rxIdleTids = 0;
@@ -11248,6 +11262,8 @@ awdlCoexBaRemoveAllPeers(struct iwx_softc *sc)
     const int gen = sc->sc_generation;
     int first = 0;
     for (unsigned i = 0; i < ItlAWDL::kMaxPeerSlots; ++i) {
+        if (awdlCacheStationsOn)
+            awdlCacheStations.lost(awdlPeers[i], awdlUptimeUS());
         const int err = awdlCoexBaRemovePeer(sc, awdlPeers[i]);
         if (gen != sc->sc_generation)
             return 0;
@@ -12308,6 +12324,42 @@ awdlCoexPeerHoldDrain(struct iwx_softc *sc, unsigned &budget)
     }
 }
 
+// One DELBA for a receive session the driver dropped under its peer (AWDLDroppedSessions.hpp), per pass of the task.
+void ItlIwx::
+awdlCoexTellDropped(struct iwx_softc *sc, uint64_t now)
+{
+#if defined(ITL_AWDL_NATIVE)
+    if (now < awdlCoexTxPauseUntilUS)
+        return;
+    ItlAWDL::DroppedSessions::Entry *entry = nullptr;
+    uint8_t tid = 0;
+    const auto open = [](const uint8_t *addr, uint8_t t) {
+        for (unsigned i = 0; i < ItlAWDL::kMaxPeerSlots; ++i) {
+            const ItlAWDL::PeerSlot &p = awdlPeers[i];
+            if (p.requests.has(t) && ItlAWDL::samePeer(p.requests.peer(), addr))
+                return true;
+            if ((p.added || p.adding) && ItlAWDL::samePeer(p.addr, addr) &&
+                ((p.rxTids & (1U << t)) || (p.answerLength && p.answerTid == t)))
+                return true;
+        }
+        return false;
+    };
+    if (!awdlDroppedSessions.next(now, open, [&](const uint8_t *addr) { return awdlCoexPeerKnown(addr, now); },
+                                  &entry, &tid))
+        return;
+    static const uint8_t kBssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
+    uint8_t delba[ItlAWDL::kDelbaLength];
+    // Reason 39 as for an idle session: the session is gone on this side.
+    if (ItlAWDL::buildDelba(delba, sizeof(delba), entry->addr, awdlCoexAddr, kBssid, tid, false, 39,
+                            ++awdlCoexBaSequence) &&
+        awdlCoexSendMgmt(sc, delba, sizeof(delba), kCoexSlotDelba)) {
+        ++awdlCoexBaDelbasSent;
+        awdlDroppedSessions.sent(*entry, tid, awdlCoexLastMgmtEnqueueId, now);
+        awdlCoexBaEvent('T', tid, entry->tries, 0, 0, awdlCoexLastMgmtEnqueueId);
+    }
+#endif
+}
+
 void ItlIwx::
 awdlCoexBaHandle(struct iwx_softc *sc)
 {
@@ -12327,6 +12379,7 @@ awdlCoexBaHandle(struct iwx_softc *sc)
             awdlPeer.macCached = false;
             awdlPeer.uncachedUS = 0;
             awdlPeer.accepted = false;
+            awdlNoteDropped(awdlPeer);
             awdlPeer.rxTids = 0;
             awdlPeer.rxTidTeardown = 0;
             awdlPeer.rxIdleTids = 0;
@@ -12355,6 +12408,7 @@ awdlCoexBaHandle(struct iwx_softc *sc)
     auto stillOurs = [&]() { return gen == sc->sc_generation && tok == awdlCoexToken && awdlCoexAdded &&
                                     awdlCoexBaFailedGen != gen; };
     const uint64_t now = awdlUptimeUS();
+    awdlCoexTellDropped(sc, now);
     // Peer handoff runs only in the task, after all existing listener guards.
     // A current, parsed request cannot evict active or queued work. It waits only while every usable slot has a
     // station; the slot whose peer has been quiet the longest gives way (ItlAWDL::idlestHandoffSlot; slot 0 only
@@ -15210,6 +15264,8 @@ iwx_rx_tx_cmd(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
                     if (kind >= kCoexSlotBaAnswer)
                         awdlCoexBaEvent('u', kind, awdlCoexSlotToken[slot], reclaimCount, statusSource,
                                         awdlCoexSlotEnqueueId[slot]);
+                    if (kind == kCoexSlotDelba)
+                        awdlDroppedSessions.result(awdlCoexSlotEnqueueId[slot], false);
                     if (delbaAttempt)
                         awdlPeer.delbaResult = 2; // Unknown result: eligible for a bounded retry.
                     continue;
@@ -15239,6 +15295,8 @@ iwx_rx_tx_cmd(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
                     awdlCoexBaEvent(kind == kCoexSlotBaAsk ? 'a' : kind == kCoexSlotDelba ? 'd' : 'q',
                                     awdlCoexSlotToken[slot], ok ? 1 : 0, reclaimCount, statusSource,
                                     awdlCoexSlotEnqueueId[slot]);
+                    if (kind == kCoexSlotDelba)
+                        awdlDroppedSessions.result(awdlCoexSlotEnqueueId[slot], ok);
                     if (kind == kCoexSlotBaAsk)
                         ++(ok ? awdlCoexBaAskOK : awdlCoexBaAskFailed);
                     else if (kind == kCoexSlotBaAnswer && ok && sameEpoch)
@@ -24026,6 +24084,7 @@ awdlCoexListener(struct iwx_softc *sc, bool add)
             awdlPeer.uncachedUS = 0;
             awdlPeer.accepted = false;
             awdlPeer.requests.clear();
+            awdlNoteDropped(awdlPeer);
             awdlPeer.rxTids = 0;
             awdlPeer.answerLength = 0;
             awdlPeer.txState = kCoexBaTxOff;

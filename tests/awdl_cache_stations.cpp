@@ -137,6 +137,23 @@ int main() {
         assert(slots[0].macCached && c.wanting() == 0);
         ++cases;
     }
+    // The driver moved the listener: a peer macOS still caches is wanted again; one it doesn't cache isn't.
+    {
+        resetSlots();
+        CacheStations c{};
+        give(0, phone);
+        c.lost(slots[0], t);
+        assert(!c.wanting());
+        c.cached(slots, 3, phone, t);
+        c.lost(slots[0], t + 1);
+        assert(c.wanting() == 1 && c.adds == 1);
+        slots[0] = PeerSlot{};
+        CacheStations::Want *w = c.next(slots, 3, t + 2);
+        assert(w && samePeer(w->addr, phone));
+        c.uncached(slots, 3, phone, t + 3);   // macOS's delete still ends it
+        assert(!c.wanting());
+        ++cases;
+    }
     printf("AWDL cache stations: %u cases passed\n", cases);
     return 0;
 }
