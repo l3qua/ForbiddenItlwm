@@ -40,6 +40,9 @@ bodies = "\n".join([
     static("static bool awdlBaPeerAway(const ItlAWDL::PeerSlot &p, uint64_t now)"),
     static("static uint32_t &awdlBaAsks(ItlAWDL::PeerSlot &p)"),
     method("bool ItlIwx::\nawdlBaAskPass("),
+    source[source.index("struct AwdlCoexPeer {"):source.index("\n};\n", source.index("struct AwdlCoexPeer {")) + 4],
+    "static AwdlCoexPeer awdlCoexPeers[16];",
+    static("static bool awdlPeerSentLately(const ItlAWDL::PeerSlot &slot, uint64_t nowUS)"),
     method("bool ItlIwx::\nawdlCoexBaTxPeer("),
     static("static inline bool awdlCoexLlwTrafficActive(uint64_t nowUS)"),
     static("static bool awdlRealTimePeer(const uint8_t *peer)"),
@@ -135,6 +138,8 @@ static uint32_t awdlCoexToken = 5, awdlCoexBaStatus, awdlCoexBaSessions, awdlCoe
     awdlCoexDelbaRxTidRemoved, awdlCoexRateWindowOK, awdlCoexRateWindowFailed, awdlCoexBaRxDeclined, awdlCoexBaRxCancelled,
     awdlPeerTxRetries;
 constexpr uint64_t kAwdlPeerTxRetryUS = 30000000ULL;
+static bool awdlPlainShort;   // -itlawdlplainshort
+static uint32_t awdlAsksOnFirstSend;
 static unsigned awdlCoexRateStep;
 static uint16_t awdlCoexBaSequence, awdlCoexLastMgmtEnqueueId;
 static bool awdlAmsduRx;
@@ -409,6 +414,46 @@ int main() {
     (void)driver.awdlCoexBaTxPeer(&hardware, awdlPeers[1], hardware.sc_generation, awdlCoexToken, clockUS);
     assert(!awdlPeers[1].txBulk.bulk && awdlPeers[1].txState == kCoexBaTxAsking && awdlPeers[1].txQueue == 5);
     ++cases;
+    // First contact (#113, #160): the peer opened nothing with us that was acknowledged and gets no bulk data, only a
+    // SYN. That alone starts the agreement, wherever the send was noted: on the slot, or in the heard table when it
+    // left before the station existed. Not for an old send, another listener's, another peer's, or with the flag.
+    {
+        enum Where { None, OnSlot, HeardTable, HeardOld, HeardOtherListener, HeardOtherPeer, OnSlotWithFlag };
+        for (int where = None; where <= OnSlotWithFlag; ++where) {
+            reset();
+            nextQueue = 5;
+            memset(awdlCoexPeers, 0, sizeof(awdlCoexPeers));
+            assert(deliver(request(10, 0, 1)) && deliver(request(11, 0, 2)));
+            settle();
+            ItlAWDL::PeerSlot &p = awdlPeers[1];
+            assert(p.added && !p.accepted && !p.txBulk.bulk && !p.dataTxUS);
+            awdlPlainShort = where == OnSlotWithFlag;
+            if (where == OnSlot || where == OnSlotWithFlag)
+                p.dataTxUS = clockUS - 1000;
+            if (where >= HeardTable && where <= HeardOtherPeer) {
+                AwdlCoexPeer &h = awdlCoexPeers[3];
+                memcpy(h.addr, request(where == HeardOtherPeer ? 12 : 11, 0, 0).peer, 6);
+                h.heardUS = clockUS;
+                h.token = awdlCoexToken - (where == HeardOtherListener);
+                h.dataTxUS = clockUS - (where == HeardOld ? ItlAWDL::kBaSentLatelyUS + 1 : 900000);
+            }
+            const uint32_t before = awdlAsksOnFirstSend;
+            sent.clear();
+            (void)driver.awdlCoexBaTxPeer(&hardware, p, hardware.sc_generation, awdlCoexToken, clockUS);
+            const bool starts = where == OnSlot || where == HeardTable;
+            assert(p.txState == (starts ? kCoexBaTxAsking : kCoexBaTxOff) && p.txQueue == (starts ? 5 : -1));
+            assert(awdlAsksOnFirstSend - before == (starts ? 1U : 0U));
+            if (starts) {   // and the next pass asks it, with the queue's own next number
+                clockUS += 300000ULL;
+                p.lastUS = clockUS;
+                (void)driver.awdlCoexBaTxPeer(&hardware, p, hardware.sc_generation, awdlCoexToken, clockUS);
+                assert(p.txAsks == 1 && sent.size() == 1 && ItlAWDL::sameAddress(sent[0].data() + 4, p.addr));
+            }
+            awdlPlainShort = false;
+            ++cases;
+        }
+        memset(awdlCoexPeers, 0, sizeof(awdlCoexPeers));
+    }
     // A queue that can't be had marks only that slot's sending as failed.
     reset();
     queueFail = 1;

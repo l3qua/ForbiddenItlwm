@@ -145,6 +145,7 @@ These restore earlier behaviour, for A/B testing only. Leave them off.
 | `-itlawdlnosharedba` | Turns off block ack when the listener shares your Wi-Fi's channel (without `-itlawdlcoexmulti`), as before 0.5.4 |
 | `itlawdlpooltype=N` | AirDrop (`awdl0`) and Continuity Camera (`llw0`) packet pool type: 0 (quantum, Tahoe's default), 1 (packet, the default on Sequoia and Sonoma from 0.5.1, and on Ventura) or 2 (experimental). Sequoia doesn't create `awdl0` with 0 |
 | `-itlawdlcoexnoorder` | Lets short frames overtake a paused aggregate queue, as older builds did |
+| `-itlawdlplainshort` | From 0.8.0-alpha.2: sends short AirDrop packets as plain data again instead of through the Block Ack session with the device, and asks for that session only when the device asked first or a large send starts, as 0.8.0-alpha.1 and older do. Only for comparing ([#160](https://github.com/retropineaple/ForbiddenItlwm/issues/160), [#113](https://github.com/retropineaple/ForbiddenItlwm/issues/113)). `ITLAWDLCoexShortFrames` shows `old rule` with it, `on` without, then how many short packets went through the session and how many beside it, and how often the Mac asked because of a first packet |
 | `-itlawdlcoexawhold`, `-itlawdlcoexbafilterhyst`, `-itlawdlcoexawsync0` | Older experiments. No gain was measured |
 | `-itlawdlnocoexbarefill` | Turns off Block Ack refill (on by default from 0.7.0-alpha.4), so frames reach the firmware only at the driver's next pass, as before |
 

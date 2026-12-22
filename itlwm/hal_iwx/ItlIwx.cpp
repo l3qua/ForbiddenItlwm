@@ -7863,6 +7863,11 @@ static bool awdlPeerAggInFlight(const ItlAWDL::PeerSlot &p, const struct iwx_sof
 // size rule for an A/B.
 static bool awdlCoexOrder = true;
 static uint32_t awdlCoexOrderViaAgg, awdlCoexOrderHeld, awdlCoexOrderSingleBehindAgg, awdlCoexOrderStalled;
+// Short frames to a peer with a send agreement go through it (ItlAWDL::shortFrameUsesAgreement), and an agreement is
+// asked for as soon as something is sent to a peer. -itlawdlplainshort restores the old rules for both.
+static bool awdlPlainShort;
+static uint32_t awdlShortViaAgreement, awdlShortBesideAgreement, awdlAsksOnFirstSend;
+static uint64_t awdlLlwToSlot0US;   // the last llw0 frame for slot 0's peer
 // awdlPeer.txLastNotifUS: when the aggregate queue last reported a Block Ack. A full queue holds short frames
 // only while it is still draining; a queue that has reported nothing for a second falls back to the old size
 // rule, so a stuck queue can't keep short frames from the peer.
@@ -8263,6 +8268,19 @@ static void awdlCoexPeerData(const uint8_t *addr, uint64_t nowUS, bool rx)
         (rx ? p.dataRxUS : p.dataTxUS) = nowUS;
         return;
     }
+}
+// Whether unicast data went to the slot's peer lately, its station's first moments included: the frame that made macOS
+// cache the peer (and so gave it a station) was sent before the station existed, and only the heard table has it.
+static bool awdlPeerSentLately(const ItlAWDL::PeerSlot &slot, uint64_t nowUS)
+{
+    if (awdlPlainShort)
+        return false;
+    if (ItlAWDL::baSentLately(slot.dataTxUS, nowUS))
+        return true;
+    for (const auto &p : awdlCoexPeers)
+        if (p.heardUS && p.token == awdlCoexToken && !memcmp(p.addr, slot.addr, 6))
+            return ItlAWDL::baSentLately(p.dataTxUS, nowUS);
+    return false;
 }
 static void awdlCoexNoteRejectReason(const uint8_t *addr, uint64_t nowUS)
 {
@@ -8846,6 +8864,13 @@ static void awdlCoexPublish()
             root->setProperty("ITLAWDLCoexOrderViaAgg", awdlCoexOrderViaAgg, 32);
             root->setProperty("ITLAWDLCoexOrderSingleBehindAgg", awdlCoexOrderSingleBehindAgg, 32);
             root->setProperty("ITLAWDLCoexOrderStalled", awdlCoexOrderStalled, 32);
+            {
+                char shortFrames[128];
+                snprintf(shortFrames, sizeof(shortFrames), "%s; through the agreement %u, singly beside it %u; "
+                         "asked on first send %u", awdlPlainShort ? "old rule" : "on", awdlShortViaAgreement,
+                         awdlShortBesideAgreement, awdlAsksOnFirstSend);
+                root->setProperty("ITLAWDLCoexShortFrames", shortFrames);
+            }
             root->setProperty("ITLAWDLCoexBaTxRespOK", awdlCoexBaTxRespOK, 32);
             root->setProperty("ITLAWDLCoexBaTxRespFailed", awdlCoexBaTxRespFailed, 32);
             root->setProperty("ITLAWDLCoexBaTxRespLastFailStatus", awdlCoexBaTxRespLastFailStatus, 32);
@@ -11057,12 +11082,19 @@ awdlCoexDataPump(struct iwx_softc *sc, unsigned budget)
             continue;
         }
         const bool earlyPayload = aggregateEligible && !aggregate && mbuf_len(next) >= 1200;
-        // A short frame follows the peer's payload onto the aggregate queue while that queue still holds
-        // frames, or took one in the last 300 ms (the same test the pause uses), so order is kept there too.
-        const bool followAgg = awdlCoexOrder && aggregateEligible && !aggregate && !earlyPayload &&
-            (sc->txq[awdlPeer.txQueue].queued > 0 ||
-             (awdlPeer.txLastAggUS && awdlUptimeUS() - awdlPeer.txLastAggUS < 300000ULL));
-        if ((aggregate || earlyPayload || followAgg) && !awdlPeer.pause.paused &&
+        // A short frame goes there too, as every further slot's does. The queue counts as in use while it holds
+        // frames or took one in the last 300 ms (the same test the pause uses), so order is kept there.
+        const bool aggInUse = aggregateEligible && (sc->txq[awdlPeer.txQueue].queued > 0 ||
+            (awdlPeer.txLastAggUS && awdlUptimeUS() - awdlPeer.txLastAggUS < 300000ULL));
+        const bool toSlot0 = unicast && ItlAWDL::sameAddress(nextBytes + 4, awdlPeer.addr);
+        const bool lowLatency = toSlot0 && ItlAWDL::hasOuterDataHeader(nextBytes + 24, mbuf_len(next) - 24);
+        if (lowLatency)
+            awdlLlwToSlot0US = awdlUptimeUS();
+        const ItlAWDL::ShortFrameView shortFrame{aggregateEligible, aggInUse, awdlCoexOrder, lowLatency,
+            awdlRealTimePeer(awdlPeer.addr) || ItlAWDL::lowLatencyRecent(awdlLlwToSlot0US, awdlUptimeUS()),
+            awdlPlainShort};
+        const bool shortViaAgg = !aggregate && !earlyPayload && ItlAWDL::shortFrameUsesAgreement(shortFrame);
+        if ((aggregate || earlyPayload || shortViaAgg) && !awdlPeer.pause.paused &&
             unicast && !mbuf_next(next) && nextBytes[0] == 0x08 &&
             uint32_t(sc->txq[awdlPeer.txQueue].queued) < awdlCoexBaTxQueuedCap() &&
             ItlAWDL::sameAddress(nextBytes + 4, awdlPeer.addr)) {
@@ -11090,8 +11122,10 @@ awdlCoexDataPump(struct iwx_softc *sc, unsigned budget)
                         awdlPeer.txLastAggUS = awdlUptimeUS();
                         if (earlyPayload)
                             ++awdlCoexBaEarlyAggFrames; // Counted only once the firmware took it.
-                        if (followAgg)
-                            ++awdlCoexOrderViaAgg;
+                        if (shortViaAgg) {
+                            ++awdlShortViaAgreement;
+                            awdlCoexOrderViaAgg += aggInUse;
+                        }
                         awdlCoexBaTxPeakQueued = MAX(awdlCoexBaTxPeakQueued, uint32_t(sc->txq[awdlPeer.txQueue].queued));
                         ++awdlCoexDataTx;
                         awdlCoexLastDataUS = awdlUptimeUS();
@@ -11111,6 +11145,8 @@ awdlCoexDataPump(struct iwx_softc *sc, unsigned budget)
         if (unicast && aggregateEligible && sc->txq[awdlPeer.txQueue].queued > 0 &&
             ItlAWDL::sameAddress(nextBytes + 4, awdlPeer.addr))
             ++awdlCoexOrderSingleBehindAgg;
+        if (toSlot0 && aggregateEligible)
+            ++awdlShortBesideAgreement;
         if (!unicast && awdlMiDue(awdlUptimeUS()) && awdlMcastHeld < nitems(awdlMcastHold)) {
             // multicast (mDNS announcements) waits behind the MI with the same change.
             awdlMcastHold[awdlMcastHeld] = next;
@@ -12045,13 +12081,17 @@ awdlCoexBaTxPeer(struct iwx_softc *sc, ItlAWDL::PeerSlot &awdlPeer, int gen, uin
         ++awdlPeerTxRetries;
     }
     (void)ItlAWDL::noteBaTxTraffic(awdlPeer.txBulk, now, awdlPeer.txFrames, awdlPeer.txState == kCoexBaTxAgreed);
-    // Slot 0's start rule: the peer accepted our answer to its own request, or a bulk send to it runs.
-    if (!ItlAWDL::baTxShouldStart(awdlPeer.accepted, awdlPeer.txBulk.bulk))
+    // Slot 0's start rule: the peer accepted our answer to its own request, a bulk send to it runs, or something was
+    // sent to it lately.
+    const bool firstSend = awdlPeerSentLately(awdlPeer, now);
+    if (!ItlAWDL::baTxShouldStart(awdlPeer.accepted, awdlPeer.txBulk.bulk, firstSend))
         return true;
     if (awdlPeer.txState == kCoexBaTxOff) {
         if (awdlPeer.queueAllocPending)
             return true;
         awdlPeer.queueAllocPending = true;
+        if (firstSend && !awdlPeer.accepted && !awdlPeer.txBulk.bulk)
+            ++awdlAsksOnFirstSend;
         const CoexBaQueueOwner owner{gen, tok, awdlPeer.epoch, index};
         const int queue = iwx_tvqm_enable_txq(sc, kAwdlBaTxTid, 0, IWX_DEFAULT_QUEUE_SIZE, awdlPeer.station, &owner);
         if (!stillOurs() || !awdlCoexBaQueueCurrent(gen, tok, owner.peer, index))
@@ -12643,13 +12683,16 @@ awdlCoexBaHandle(struct iwx_softc *sc)
         ++awdlPeerTxRetries;
     }
     // Slot 0's bulk detector counts sends to any peer, so a bulk send counts here only if it goes to this one.
-    if (!ItlAWDL::baTxShouldStart(awdlPeer.accepted,
-                                  awdlPeer.txBulk.bulk && ItlAWDL::sameAddress(awdlCoexTxDest, awdlPeer.addr)))
+    const bool bulkToPeer = awdlPeer.txBulk.bulk && ItlAWDL::sameAddress(awdlCoexTxDest, awdlPeer.addr);
+    const bool firstSend = awdlPeerSentLately(awdlPeer, now);
+    if (!ItlAWDL::baTxShouldStart(awdlPeer.accepted, bulkToPeer, firstSend))
         return;
     if (awdlPeer.txState == kCoexBaTxOff) {
         if (awdlPeer.queueAllocPending)
             return;
         awdlPeer.queueAllocPending = true;
+        if (firstSend && !awdlPeer.accepted && !bulkToPeer)
+            ++awdlAsksOnFirstSend;
         const CoexBaQueueOwner owner{gen, tok, awdlPeer.epoch, 0};
         const int queue = iwx_tvqm_enable_txq(sc, kAwdlBaTxTid, 0, IWX_DEFAULT_QUEUE_SIZE, kAwdlBaStationId, &owner);
         if (!stillOurs() || !awdlCoexBaQueueCurrent(gen, tok, owner.peer))
@@ -29795,6 +29838,7 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         // and each listener setup then took normal Wi-Fi down with it. The flag is ignored.
         awdlCoexLowLatency = false;
         awdlCoexOrder = !PE_parse_boot_argn("-itlawdlcoexnoorder", &dummy, sizeof(dummy));
+        awdlPlainShort = PE_parse_boot_argn("-itlawdlplainshort", &dummy, sizeof(dummy));
         awdlCoexAwSyncAssume = awdlCoexData && PE_parse_boot_argn("-itlawdlcoexawsync0", &dummy, sizeof(dummy));
         awdlCoexGate = !PE_parse_boot_argn("-itlawdlcoexnogate", &dummy, sizeof(dummy));
         awdlRxLoss = itlResFlag("-itlrxloss", kItlResDiag);

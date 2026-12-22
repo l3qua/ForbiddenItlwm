@@ -101,6 +101,49 @@ int main() {
     // Start rule: an accepted answer or a bulk send, either one.
     assert(baTxShouldStart(true, false) && baTxShouldStart(false, true) && !baTxShouldStart(false, false));
     ++cases;
+    // Something sent to the peer lately starts it too; a peer nothing was sent to (or not for a while) isn't asked.
+    assert(baTxShouldStart(false, false, true) && !baTxShouldStart(false, false, false));
+    assert(baSentLately(now, now) && baSentLately(now - kBaSentLatelyUS, now));
+    assert(!baSentLately(now - kBaSentLatelyUS - 1, now) && !baSentLately(0, now) && !baSentLately(now + 1, now));
+    assert(!baSentLately(0, 1));   // "none" right after boot isn't "lately"
+    cases += 4;
+    // Short frames. The case of #113 and #160: the phone agreed, its queue is idle, and a SYN-ACK goes out.
+    const ShortFrameView idle1{true, false, true, false, false, false};
+    assert(shortFrameUsesAgreement(idle1));
+    ShortFrameView f = idle1;
+    f.agreed = false;   // nothing agreed: singly, whatever else holds
+    f.queueInUse = true;
+    assert(!shortFrameUsesAgreement(f));
+    f = idle1;
+    f.lowLatency = true;   // llw0's stay single, unless they could overtake
+    assert(!shortFrameUsesAgreement(f));
+    f.queueInUse = true;
+    assert(shortFrameUsesAgreement(f));
+    cases += 4;
+    // A real-time session with the peer: awdl0's short frames too, so that no pause of the queue holds llw0's frames.
+    f = idle1;
+    f.realTime = true;
+    assert(!shortFrameUsesAgreement(f));
+    f.queueInUse = true;   // behind frames already there, as before
+    assert(shortFrameUsesAgreement(f));
+    f.keepOrder = false;
+    assert(!shortFrameUsesAgreement(f));
+    assert(!lowLatencyRecent(0, now) && lowLatencyRecent(now, now) && lowLatencyRecent(now - kLowLatencyRecentUS + 1, now));
+    assert(!lowLatencyRecent(now - kLowLatencyRecentUS, now) && !lowLatencyRecent(now + 1, now));
+    cases += 5;
+    // During one, and with -itlawdlplainshort, the rule is exactly the old one: only behind frames already on the
+    // queue, and only with order.
+    for (unsigned bits = 0; bits < 16; ++bits) {
+        const ShortFrameView v{bool(bits & 1), bool(bits & 2), bool(bits & 4), bool(bits & 8), true, false};
+        assert(shortFrameUsesAgreement(v) == (v.agreed && v.queueInUse && v.keepOrder));
+        ++cases;
+    }
+    // -itlawdlplainshort gives back the old rule exactly: only behind frames already on the queue, and only with order.
+    for (unsigned bits = 0; bits < 16; ++bits) {
+        const ShortFrameView v{bool(bits & 1), bool(bits & 2), bool(bits & 4), bool(bits & 8), false, true};
+        assert(shortFrameUsesAgreement(v) == (v.agreed && v.queueInUse && v.keepOrder));
+        ++cases;
+    }
     // Asking, in slot 0's order. A busy peer, nothing pending: ask.
     const uint64_t idle = 30000000;
     const BaAskView ask{true, now - 1000, 0, now - 300000, false, 5};
