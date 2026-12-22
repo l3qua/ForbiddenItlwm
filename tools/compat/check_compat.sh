@@ -66,6 +66,9 @@ elif [ "$OS_BUILD" = "25G424" ]; then
 elif [ "$OS_BUILD" = "25G429" ]; then
     pass "macOS $OS_VER ($OS_BUILD): on the list from 0.8.0-alpha.1 (PR #176), verified on hardware;"
     warn "0.7.0-beta.4 and older keep AirDrop off here and lack 25G429's BTLEAdvFixup patterns."
+elif [ "$OS_BUILD" = "25G5511b" ]; then
+    pass "macOS $OS_VER ($OS_BUILD): on the list from 0.8.0-alpha.2, from a user's check-my-mac report;"
+    warn "0.8.0-alpha.1 and older keep AirDrop off here unless -itlawdlanybuild is set."
 elif [ "$OS_BUILD" = "25G416" ]; then
     pass "macOS $OS_VER ($OS_BUILD): on the list from 0.7.0-beta.3, from a user's check-my-mac report;"
     warn "0.7.0-beta.2 and older keep AirDrop off here unless -itlawdlanybuild is set."
@@ -79,6 +82,7 @@ elif [ "${OS_MAJOR:-0}" = "15" ]; then
     # The Sequoia kexts (ForbiddenItlwm and BTLEAdvFixup for Sequoia), not the Tahoe ones.
     SEQ_VERIFIED="24H23 24H241"   # checked offline as build pairs
     SEQ_NEXT="24H32 24H230 24H232 24G419 24G517 24G824 24G830"   # checked offline; on the list from 0.7.0-alpha.2
+    SEQ_NEW="24H326"   # 15.8.4, from its installer; on the list from 0.8.0-alpha.2
     OS_MINOR=$(echo "$OS_VER" | cut -d. -f2)
     if echo " $SEQ_VERIFIED " | grep -q " $OS_BUILD "; then
         pass "macOS $OS_VER ($OS_BUILD): supported by the Sequoia kexts. Users report AirDrop working on 15.8.1 to 15.8.3"
@@ -87,6 +91,9 @@ elif [ "${OS_MAJOR:-0}" = "15" ]; then
         pass "macOS $OS_VER ($OS_BUILD): its Wi-Fi stack was checked offline and is fully supported from 0.7.0-alpha.2."
         warn "With 0.7.0-alpha.1 or older, AirDrop's announcement copy stays off here (15.8.1, 15.8.2) or AirDrop stays off"
         warn "(15.7.x). See the bluetoothd check below for BTLEAdvFixup. Please report your result."
+    elif echo " $SEQ_NEW " | grep -q " $OS_BUILD "; then
+        pass "macOS $OS_VER ($OS_BUILD): its Wi-Fi stack was checked offline and is supported from 0.8.0-alpha.2, with its"
+        warn "BTLEAdvFixup. Older BTLEAdvFixup versions lack two patterns here. Please report your result."
     elif [ "${OS_MINOR:-0}" = "8" ]; then
         warn "macOS $OS_VER ($OS_BUILD): expected to work with the Sequoia kexts (same 15.8 kernel family), but this build"
         warn "wasn't checked offline. The driver still checks Apple's Wi-Fi tables at boot. Please report your result."
@@ -357,15 +364,15 @@ if [ -r "$BTD" ] && command -v perl >/dev/null 2>&1; then
             @randomAddress = (n("83b88002000003772331ffe8148fdaff"), n("83b88002000003772390909090909090"));
             @extendedConnection = (n("410fb6ffe895a4dbff"), n("31ffffc7e895a4dbff"));
         } elsif ($ENV{BT_SET} eq "sequoia") {
-            # 15.8.x, plus the 15.7.x set (15.7.3, 15.7.8, 15.7.9). Only one set can match a given bluetoothd.
+            # 15.8 to 15.8.3, the 15.7.x set (15.7.3, 15.7.8, 15.7.9), and two patterns for 15.8.4. Only one set can match a given bluetoothd.
             @advertising = (n("84c00f8438010000e8104cf9ff488b084889c7ff91c00700004189c6") + n("84c00f8438010000e8c04cf9ff488b084889c7ff91c00700004189c6"),
                             n("84c0909090909090e8104cf9ff488b084889c7b801000000904189c6") + n("84c0909090909090e8c04cf9ff488b084889c7b801000000904189c6"));
             @scanning = (n("84c00f8438010000e8ba4ef9ff488b084889c7ff91480800004189c6") + n("84c00f8438010000e86a4ff9ff488b084889c7ff91480800004189c6"),
                          n("84c0909090909090e8ba4ef9ff488b084889c7b801000000904189c6") + n("84c0909090909090e86a4ff9ff488b084889c7b801000000904189c6"));
-            @randomAddress = (n("83b8f8020000037723" . "31ffe859abd2ff") + n("83b8f802000003772331ffe879acd2ff") + n("83b8f802000003772331ffe87dadd2ff"),
+            @randomAddress = (n("83b8f8020000037723" . "31ffe859abd2ff") + n("83b8f802000003772331ffe879acd2ff") + n("83b8f802000003772331ffe87dadd2ff") + n("83b8f802000003772331ffe85daad2ff"),
                               n("83b8f802000003772390909090909090"));
-            @extendedConnection = (n("0fb6bd5effffffe800cfd3ff") + n("0fb6bd5effffffe820d0d3ff") + n("0fb6bd5effffffe824d1d3ff"),
-                                   n("bf010000009090e800cfd3ff") + n("bf010000009090e820d0d3ff") + n("bf010000009090e824d1d3ff"));
+            @extendedConnection = (n("0fb6bd5effffffe800cfd3ff") + n("0fb6bd5effffffe820d0d3ff") + n("0fb6bd5effffffe824d1d3ff") + n("0fb6bd5effffffe804ced3ff"),
+                                   n("bf010000009090e800cfd3ff") + n("bf010000009090e820d0d3ff") + n("bf010000009090e824d1d3ff") + n("bf010000009090e804ced3ff"));
         } else {
             # Tahoe: the 26.7.1, 26.7.3 and 26.7.4 (25G429) sets. Only one set can match a given bluetoothd.
             @advertising = (n("84c00f8438010000e80878f8ff488b084889c7ff91180900004189c6") + n("84c00f8438010000e81878f8ff488b084889c7ff91180900004189c6"),

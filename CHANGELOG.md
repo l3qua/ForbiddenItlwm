@@ -19,6 +19,10 @@
 - **A first packet could be dropped as a duplicate:** the duplicate check started from sequence number 0, which is a valid number, so a repeated first packet numbered 0 was thrown away. Fixed for AirDrop devices ([PR #189](https://github.com/retropineaple/ForbiddenItlwm/pull/189), thanks to bayernliga123) and for the router, where the check now also starts fresh on every join.
 - **Three requests no longer wait on a driver that is stopping** ([PR #190](https://github.com/retropineaple/ForbiddenItlwm/pull/190), thanks to bayernliga123): setting a key and reading or setting the RSN element now fail at once while the driver shuts down, like the other requests.
 
+**macOS builds**
+- **Sequoia 15.8.4 (`24H326`)** ([#172](https://github.com/retropineaple/ForbiddenItlwm/issues/172), thanks to abbasabidii for the report): added to the driver's list, checked offline from Apple's installer, so the announcement copy runs there too. BTLEAdvFixup gets the two AirDrop patterns it lacked on this build (`randomAddress`, `extendedConnection`), and its Instant Hotspot patterns. Not tested on hardware.
+- **Tahoe 26.7.5 beta (`25G5511b`)** added, from a user's `check-my-mac.pl` report in [discussion #98](https://github.com/retropineaple/ForbiddenItlwm/discussions/98).
+
 **Bluetooth**
 - **`-btleadvswirk`: the Filter Accept List commands BTLEAdvFixup adds no longer confuse `bluetoothd`.** The controller's answers to BTLEAdvFixup's own LE Add/Remove Device To Filter Accept List commands reached `bluetoothd`, which then took one of them as the answer to its own next add or remove. They are now turned into a Command Complete for no command (opcode `0x0000`), and their status is checked: an add the controller refuses is no longer recorded as being in the list. BTLEAdvFixup's own commands also go out one at a time (each waits up to 30 ms for the previous answer), so an IRK clear no longer sends up to 16 removes back to back, past the controller's 3-command limit. New counters: `BTLEAdvSwIrkFalSwallowed`, `BTLEAdvSwIrkFalRefused`, `BTLEAdvSwIrkFalExpired`, `BTLEAdvSwIrkFalPaceTimeouts`.
 

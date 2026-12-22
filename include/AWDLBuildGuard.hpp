@@ -17,12 +17,14 @@
 // import matches, and the 0.7.0-beta.3 kext (the same imports as 0.7.0-beta.4's) ran AirDrop on it.
 // 25G429 (a third 26.7.4 build) the same way: its six IO80211 tables' sizes and names match 25G342's and every import
 // of the kext is present; AirDrop ran on it on hardware, with a kext that also carries Meteor Lake support.
+// 25G5511b (26.7.5 beta) from a user's report: its kernel is its own, and every table, layout and import matches 25G342's.
 // Sequoia: 24H23 (15.8) and 24H241 (15.8.3) offline, from their Kernel Debug Kits (identical
 // IO80211Family virtual tables; the AWDL subclass audited against them). 24H32 is binary-identical to 24H23,
 // and 24H230 and 24H232 carry 24H241's kernel and IO80211Family. The 15.7.x builds 24G419, 24G517 and 24G830:
 // the same six IO80211 tables and AWDL, interface and buffer code as 24H23 (they differ in NAN code only),
 // IOSkywalkFamily's tables identical, all imports present. Other 15.8.x kernels (xnu-11417.140.69.71x) are
-// allowed as "expected": the runtime vtable check still has to pass.
+// allowed as "expected": the runtime vtable check still has to pass. 24H326 (15.8.4) from its installer's kernel
+// collection: the six IO80211 tables' sizes and names equal 24H241's, and every layout and import matches.
 // Sonoma: 23J631 (14.8.9) offline, from its Kernel Debug Kit; 23J220 (14.8.3) and 23J319 (14.8.4) the same
 // way (identical tables and AWDL code; IONetworkingFamily identical). 23J520 (14.8.7), 23J620 (14.8.8) and 24G824
 // (15.7.8) from their installers' kernel collections (tools/check-my-mac.pl --kc): the protocol table, the six
@@ -65,6 +67,7 @@ constexpr VerifiedBuild kVerifiedBuilds[] = {
     {"24H230", "xnu-11417.140.69.713.47~2/RELEASE_X86_64"},   // macOS 15.8.2
     {"24H232", "xnu-11417.140.69.713.47~2/RELEASE_X86_64"},   // macOS 15.8.2
     {"24H241", "xnu-11417.140.69.713.47~2/RELEASE_X86_64"},   // macOS 15.8.3
+    {"24H326", "xnu-11417.140.69.714.21~3/RELEASE_X86_64"},   // macOS 15.8.4 (installer's KC)
 };
 // Later 15.8.x updates: same kernel train, not checked offline.
 constexpr const char *kExpectedKernelPrefix = "xnu-11417.140.69.71";
@@ -80,6 +83,7 @@ constexpr VerifiedBuild kVerifiedBuilds[] = {
     {"25G422", "xnu-12377.161.15.702.20~1/RELEASE_X86_64"},   // macOS 26.7.4 beta (check-my-mac report)
     {"25G424", "xnu-12377.161.15.702.20~2/RELEASE_X86_64"},   // macOS 26.7.4 (check-my-mac report)
     {"25G429", "xnu-12377.161.15.702.20~3/RELEASE_X86_64"},   // macOS 26.7.4 (check-my-mac report, then on hardware)
+    {"25G5511b", "xnu-12377.161.15.703.7~3/RELEASE_X86_64"},  // macOS 26.7.5 beta (check-my-mac report)
 };
 #endif
 

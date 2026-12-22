@@ -21,7 +21,7 @@ use Digest::SHA qw(sha256_hex);
 use MIME::Base64 qw(decode_base64);
 use IO::Uncompress::Gunzip qw(gunzip $GunzipError);
 
-my $VERSION = '3';  # raise whenever the build lists change, so a report shows which copy ran
+my $VERSION = '4';  # raise whenever the build lists change, so a report shows which copy ran
 
 # BEGIN GENERATED PATTERNS (tools/gen_check_my_mac.py)
 our @KNOWN = (
@@ -60,6 +60,10 @@ our @KNOWN = (
     ['sequoia', 'irkAdd', 'irkAddFind1573', '488b057aa089004885c07413', '488d05de69fcff4885c07413'],
     ['sequoia', 'irkRemove', 'irkRemoveFind1573', '488b0500a089004885c07417', '488d05b56bfcff4885c07417'],
     ['sequoia', 'irkClear', 'irkClearFind1573', '488b05879f89004885c0740c', '488d05eb6cfcff4885c0740c'],
+    ['sequoia', 'irkAdd', 'irkAddFind1584', '488b05daab89004885c07413', '488d059e68fcff4885c07413'],
+    ['sequoia', 'irkRemove', 'irkRemoveFind1584', '488b0560ab89004885c07417', '488d05756afcff4885c07417'],
+    ['sequoia', 'irkClear', 'irkClearFind1584', '488b05e7aa89004885c0740c', '488d05ab6bfcff4885c0740c'],
+    ['sequoia', 'irkVscPort7', 'irkVscPort7Find', '4c8d3d42e47400498b1f4889df31f6e83b904c0084c074354489f6e895eaffff4c8d45c041c7000201220849894004488d3dab39ceff488d0d64645f004889de31d241b90c000000e8fa884c00', '4585f675126641c7877c010000010141c6877e010000014c8d3d2be47400498b1f9090909090909090909090909090909090909090909090909090909090909090909090909090909090909090'],
     ['sequoia', 'advertising', 'advertisingFind', '84c00f8438010000e8104cf9ff488b084889c7ff91c00700004189c6', '84c0909090909090e8104cf9ff488b084889c7b801000000904189c6'],
     ['sequoia', 'scanning', 'scanningFind', '84c00f8438010000e8ba4ef9ff488b084889c7ff91480800004189c6', '84c0909090909090e8ba4ef9ff488b084889c7b801000000904189c6'],
     ['sequoia', 'randomAddress', 'randomAddressFind', '83b8f802000003772331ffe859abd2ff', '83b8f802000003772390909090909090'],
@@ -71,6 +75,8 @@ our @KNOWN = (
     ['sequoia', 'extendedConnection', 'extendedConnectionFind157', '0fb6bd5effffffe820d0d3ff', 'bf010000009090e820d0d3ff'],
     ['sequoia', 'randomAddress', 'randomAddressFind1573', '83b8f802000003772331ffe87dadd2ff', '83b8f802000003772390909090909090'],
     ['sequoia', 'extendedConnection', 'extendedConnectionFind1573', '0fb6bd5effffffe824d1d3ff', 'bf010000009090e824d1d3ff'],
+    ['sequoia', 'randomAddress', 'randomAddressFind1584', '83b8f802000003772331ffe85daad2ff', '83b8f802000003772390909090909090'],
+    ['sequoia', 'extendedConnection', 'extendedConnectionFind1584', '0fb6bd5effffffe804ced3ff', 'bf010000009090e804ced3ff'],
     ['sequoia', 'advertisingSets', 'advertisingSetsFind', '448bb7f80200004181fed00700007222b0044181fea00f00000f828d000000418d8e78ecffffb00881f9e9030000735beb7a4585f67454', '448bb7f80200004181fed00700007222b0044181fea00f00000f828d000000418d8e78ecffffb00881f9e9030000735beb7a4585f69090'],
     ['sonoma', 'irkVscPort0', 'irkVscPort0Find', '4c8d25906969004d8b3c244c89ff31f6e89a79460084c074354489f6e8a6eeffff4c8d45b041c7000201220849894004488d3d00a8d3ff488d0d895056004c89fe31d241b90c000000e8eb734600', '4585f6751066c783720100000101c68374010000014c8d257b6969004d8b3c2490909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090'],
     ['sonoma', 'irkVscPort1', 'irkVscPort1Find', '4c8d25706c69004d8b3c244c89ff31f6e8fa7b460084c074354489f6e8a6eeffff4c8d45b041c7000201220849894004488d3de0aad3ff488d0d695356004c89fe31d241b90c000000e84b764600', '4585f6751066c783720100000101c68374010000014c8d255b6c69004d8b3c2490909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090'],
