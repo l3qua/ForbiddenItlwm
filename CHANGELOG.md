@@ -21,6 +21,9 @@
 
 **macOS builds**
 - **Sequoia 15.8.4 (`24H326`)** ([#172](https://github.com/retropineaple/ForbiddenItlwm/issues/172), thanks to abbasabidii for the report): added to the driver's list, checked offline from Apple's installer, so the announcement copy runs there too. BTLEAdvFixup gets the two AirDrop patterns it lacked on this build (`randomAddress`, `extendedConnection`), and its Instant Hotspot patterns. Not tested on hardware.
+- **Sequoia 15.8.5 (`24H350`), Sonoma 14.8.10 (`23J643`) and Tahoe 26.7.5 (`25G450`)** added, checked offline from Apple's installers. Their `bluetoothd` matches the patterns for 15.8.4, 14.8.9 and 26.7.4. Not tested on hardware.
+- **Instant Hotspot patterns for Tahoe 26.7.4 (`25G429`) and 26.7.5** (`-btleadvirklist`): the older ones don't match Apple's `bluetoothd` there.
+- **`tools/check-my-mac.pl`** also reports the Instant Hotspot patterns, with the bytes needed to add a build, and no longer misses some possible matches when a pattern isn't found.
 - **Tahoe 26.7.5 beta (`25G5511b`)** added, from a user's `check-my-mac.pl` report in [discussion #98](https://github.com/retropineaple/ForbiddenItlwm/discussions/98).
 
 **Bluetooth**

@@ -45,6 +45,9 @@ our @KNOWN = (
     ['tahoe', 'irkAdd', 'irkAddFind2673', '488b05ae2a94004885c07413', '488d05d828fcff4885c07413'],
     ['tahoe', 'irkRemove', 'irkRemoveFind2673', '488b05342a94004885c07417', '488d05af2afcff4885c07417'],
     ['tahoe', 'irkClear', 'irkClearFind2673', '488b05bb2994004885c0740c', '488d05e52bfcff4885c0740c'],
+    ['tahoe', 'irkAdd', 'irkAddFind2674', '488b059d3794004885c07413', '488d055728fcff4885c07413'],
+    ['tahoe', 'irkRemove', 'irkRemoveFind2674', '488b05233794004885c07417', '488d052e2afcff4885c07417'],
+    ['tahoe', 'irkClear', 'irkClearFind2674', '488b05aa3694004885c0740c', '488d05642bfcff4885c0740c'],
     ['tahoe', 'irkVsc', 'irkVscFind2671', '4181fe701700000f85a4feffffb001418887dc010000418887e401000041c7879801000001010101', '4181fe70170000751490909090b001418887dc010000418887e401000041c7879801000000010101'],
     ['sequoia', 'irkVscPort2', 'irkVscPort2Find', '4c8d3d32db7400498b1f4889df31f6e8e58b4c0084c074354489f6e895eaffff4c8d45c041c7000201220849894004488d3dcb40ceff488d0dd4565f004889de31d241b90c000000e8aa844c00', '4585f675126641c7877c010000010141c6877e010000014c8d3d1bdb7400498b1f9090909090909090909090909090909090909090909090909090909090909090909090909090909090909090'],
     ['sequoia', 'irkVscPort3', 'irkVscPort3Find', '4c8d3df2d87400498b1f4889df31f6e8558d4c0084c074354489f6e895eaffff4c8d45c041c7000201220849894004488d3d8b3eceff488d0dd4585f004889de31d241b90c000000e81a864c00', '4585f675126641c7877c010000010141c6877e010000014c8d3ddbd87400498b1f9090909090909090909090909090909090909090909090909090909090909090909090909090909090909090'],
@@ -492,6 +495,7 @@ if ($iom) {
 say_('');
 say_('[bluetoothd]');
 my $bt = x86_slice(slurp($opt{bluetoothd}));
+my $hotspotMissing = '';
 if (!defined $bt) {
     say_('  not readable');
     push @problems, "couldn't read bluetoothd";
@@ -507,11 +511,13 @@ if (!defined $bt) {
     $shape{scanning} = $shape{advertising};
     # The advertising set count query: chipset compared with 2000, later "test r14d,r14d; je" for chipset 0.
     $shape{advertisingSets} = qr/(?:\x41\x81\xfe|\x81\xfb)\xd0\x07\x00\x00\x72.(?:\xb0\x04|\x41\x81\xfe\x9f\x0f)/s;
-    for my $site (qw(advertising scanning randomAddress extendedConnection dupFilter advertisingSets)) {
+    my $count = sub { my ($p) = @_; my ($n, $pos, $at) = (0, 0, -1);
+                      while (($pos = index($bt, $p, $pos)) >= 0) { $n++; $at = $pos; $pos++; } return ($n, $at); };
+    # The patterns of one site that match this bluetoothd once: [name, offset, note].
+    my $match = sub {
+        my ($site) = @_;
         my @hits;
-        my $count = sub { my ($p) = @_; my ($n, $pos, $at) = (0, 0, -1);
-                          while (($pos = index($bt, $p, $pos)) >= 0) { $n++; $at = $pos; $pos++; } return ($n, $at); };
-        for my $k (grep { $_->[0] eq ($family || '') && $_->[1] eq $site } @KNOWN) {
+        for my $k (grep { $_->[0] eq ($family || '') && $_->[1] =~ /^$site(?:Port\d+)?$/ } @KNOWN) {
             my ($find, $rep) = (pack('H*', $k->[3]), pack('H*', $k->[4]));
             my ($n, $at) = $count->($find);
             # With BTLEAdvFixup loaded, reading bluetoothd returns the pages it already patched.
@@ -523,12 +529,17 @@ if (!defined $bt) {
                 $patchedSeen = 1 if $n != 1;
             }
         }
+        return @hits;
+    };
+    for my $site (qw(advertising scanning randomAddress extendedConnection dupFilter advertisingSets)) {
+        my @hits = $match->($site);
         if (@hits) {
             say_(sprintf('  %-19s OK (%s at 0x%x%s)', $site, $hits[0][0], $hits[0][1], $hits[0][2]));
             next;
         }
         # No pattern of this build matched: show where code of the same shape is, so the site can be added.
         my @cand;
+        pos($bt) = 0;   # an earlier search that stopped at its limit left its place behind
         while ($bt =~ /$shape{$site}/g) { push @cand, $-[0]; last if @cand >= 6; }
         say_(sprintf('  %-19s NO PATTERN (%d candidate%s by shape)', $site, scalar @cand, @cand == 1 ? '' : 's'));
         push @todo, "bluetoothd $site";
@@ -536,6 +547,48 @@ if (!defined $bt) {
             my $from = $c >= 16 ? $c - 16 : 0;
             say_(sprintf('    0x%x: %s', $c, unpack('H*', substr($bt, $from, 64))));
         }
+    }
+    # Instant Hotspot (-btleadvlocalkeys -btleadvirklist). Not needed for AirDrop, so a miss isn't a problem of the build;
+    # the bytes printed are what a new pattern needs.
+    if ($family) {
+        say_('  Instant Hotspot (opt-in flags):');
+        my @miss;
+        for my $site (qw(localKeys irkAdd irkRemove irkClear irkVsc)) {
+            my @hits = $match->($site);
+            say_(sprintf('    %-17s %s', $site, @hits ? sprintf('OK (%s at 0x%x%s)', @{$hits[0]}) : 'NO PATTERN'));
+            push @miss, $site unless @hits;
+        }
+        if (grep { /^irk/ } @miss) {
+            # The three wrappers load neighbouring slots; each should call the function that logs its own name.
+            my (%slot, %text, %func);
+            my %jump = (0x13 => 0, 0x17 => 8, 0x0c => 16);   # the wrapper's own length: add, remove, clear
+            pos($bt) = 0;
+            while ($bt =~ /\x48\x8b\x05(.{4})\x48\x85\xc0\x74([\x13\x17\x0c])/gs) {
+                push @{$slot{$-[0] + 7 + unpack('l<', $1) - $jump{ord $2}}[$jump{ord $2} / 8]}, $-[0];
+            }
+            for my $n (qw(Add Remove Clear)) {
+                my $at = index($bt, "OI_STATUS _BCM_LEMeta${n}Irk(");
+                $text{$at} = $n if $at >= 0;
+            }
+            pos($bt) = 0;
+            while ($bt =~ /[\x48\x4c]\x8d[\x05\x0d\x15\x1d\x25\x2d\x35\x3d](?=(.{4}))/gs) {
+                my $n = $text{$-[0] + 7 + unpack('l<', $1)};
+                $func{$n} = rindex($bt, "\x55\x48\x89\xe5", $-[0]) if defined $n;
+            }
+            for my $w (map { $slot{$_} } sort { $a <=> $b } keys %slot) {
+                next unless $w->[0] && $w->[1] && $w->[2];
+                say_(sprintf('      0x%x %s, 0x%x %s, 0x%x %s', map { $_->[0], unpack('H*', substr($bt, $_->[0], 12)) } @$w));
+            }
+            say_('      functions: ' . join(', ', map { "$_ " . (defined $func{$_} ? sprintf('0x%x', $func{$_}) : '?') } qw(Add Remove Clear)));
+        }
+        if (grep { $_ eq 'irkVsc' } @miss) {
+            my $n = 0;
+            pos($bt) = 0;
+            while ($bt =~ /\x4c\x8d.....\x49\x8b.\x48\x89\xdf\x31\xf6\xe8....\x84\xc0\x74.\x44\x89\xf6\xe8/gs) {
+                say_(sprintf('      0x%x: %s', $-[0], unpack('H*', substr($bt, $-[0], 80)))) if $n++ < 3;
+            }
+        }
+        $hotspotMissing = join(', ', @miss);
     }
     if ($live) {
         # codesign reads the file through the shared file cache, where BlueToolFixup and BTLEAdvFixup patch
@@ -564,5 +617,6 @@ if (!@problems && !@todo) {
 } else {
     say_('RESULT: ' . join('; ', (map { "problem: $_" } @problems), (map { "needs a new pattern: $_" } @todo)));
 }
+say_("Instant Hotspot needs new patterns here (AirDrop doesn't use them): $hotspotMissing.") if $hotspotMissing;
 print map { "$_\n" } @out;
 exit((@problems || @todo) ? 1 : 0);

@@ -17,6 +17,9 @@ int main() {
     assert(checkBuild(n4, "23J319") == BuildCheck::Verified && buildPairVerified(n4, "23J319"));   // 14.8.4
     assert(checkBuild(n4, "23J220") == BuildCheck::UnknownBuild && !buildPairVerified(n9, "23J319"));
     assert(buildPairVerified("root:xnu-10063.141.1.712.16~1/RELEASE_X86_64", "23J520") && buildPairVerified(n9, "23J620"));   // 14.8.7, 14.8.8
+    // 14.8.10 runs 14.8.9's kernel.
+    assert(buildPairVerified("root:xnu-10063.141.1.713.39~1/RELEASE_X86_64", "23J643"));
+    assert(!buildPairVerified("root:xnu-10063.141.1.712.16~1/RELEASE_X86_64", "23J643"));
     // A 14.8.x kernel not on the list isn't "expected", it's unknown.
     assert(checkBuild("root:xnu-10063.141.1.712.5~1/RELEASE_X86_64", nullptr) == BuildCheck::UnknownKernel);
     assert(checkBuild("root:xnu-10063.141.1.713.39~1/DEVELOPMENT_X86_64", nullptr) == BuildCheck::UnknownKernel);
@@ -45,6 +48,7 @@ int main() {
     const char *s84 = "Darwin Kernel Version 24.6.0: Fri Nov 20 15:31:39 PST 2026; root:xnu-11417.140.69.714.21~3/RELEASE_X86_64";
     assert(checkBuild(s84, "24H326") == BuildCheck::Verified && buildPairVerified(s84, "24H326"));
     assert(!buildPairVerified(s3, "24H326") && !buildPairVerified(s84, "24H241"));
+    assert(buildPairVerified(s84, "24H350") && !buildPairVerified(s3, "24H350"));   // 15.8.5 runs 15.8.4's kernel
     assert(checkBuild("root:xnu-11417.140.69.712.80~3/DEVELOPMENT_X86_64", nullptr) == BuildCheck::UnknownKernel);
     assert(checkBuild("root:xnu-11417.121.6~2/RELEASE_X86_64", nullptr) == BuildCheck::UnknownKernel);   // older Sequoia
     assert(checkBuild("root:xnu-12377.161.15.700.19~2/RELEASE_X86_64", "25G241") == BuildCheck::UnknownKernel);  // Tahoe kernel
@@ -84,10 +88,10 @@ int main() {
     const char *k6 = "Darwin Kernel Version 25.6.0: root:xnu-12377.161.15.702.20~3/RELEASE_X86_64";
     assert(checkBuild(k6, "25G429") == BuildCheck::Verified && buildPairVerified(k6, "25G429"));
     assert(!buildPairVerified(k5, "25G429") && !buildPairVerified(k6, "25G424"));
-    // 26.7.5 beta (25G5511b), again with its own kernel.
+    // 26.7.5 (25G450) runs 25G429's kernel; its beta (25G5511b) had a later one.
     const char *k7 = "Darwin Kernel Version 25.6.0: root:xnu-12377.161.15.703.7~3/RELEASE_X86_64";
-    assert(buildPairVerified(k7, "25G5511b"));
-    assert(!buildPairVerified(k6, "25G5511b"));
+    assert(buildPairVerified(k6, "25G450") && buildPairVerified(k7, "25G5511b"));
+    assert(!buildPairVerified(k7, "25G450") && !buildPairVerified(k6, "25G5511b") && !buildPairVerified(k5, "25G450"));
     assert(checkBuild(kx, "25H10") == BuildCheck::UnknownKernel);
     assert(checkBuild(kx, "") == BuildCheck::UnknownKernel);
     assert(checkBuild(nullptr, "25G241") == BuildCheck::UnknownKernel);

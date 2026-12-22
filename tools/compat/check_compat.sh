@@ -66,8 +66,8 @@ elif [ "$OS_BUILD" = "25G424" ]; then
 elif [ "$OS_BUILD" = "25G429" ]; then
     pass "macOS $OS_VER ($OS_BUILD): on the list from 0.8.0-alpha.1 (PR #176), verified on hardware;"
     warn "0.7.0-beta.4 and older keep AirDrop off here and lack 25G429's BTLEAdvFixup patterns."
-elif [ "$OS_BUILD" = "25G5511b" ]; then
-    pass "macOS $OS_VER ($OS_BUILD): on the list from 0.8.0-alpha.2, from a user's check-my-mac report;"
+elif [ "$OS_BUILD" = "25G450" ] || [ "$OS_BUILD" = "25G5511b" ]; then
+    pass "macOS $OS_VER ($OS_BUILD): its Wi-Fi stack was checked offline and is supported from 0.8.0-alpha.2;"
     warn "0.8.0-alpha.1 and older keep AirDrop off here unless -itlawdlanybuild is set."
 elif [ "$OS_BUILD" = "25G416" ]; then
     pass "macOS $OS_VER ($OS_BUILD): on the list from 0.7.0-beta.3, from a user's check-my-mac report;"
@@ -82,7 +82,7 @@ elif [ "${OS_MAJOR:-0}" = "15" ]; then
     # The Sequoia kexts (ForbiddenItlwm and BTLEAdvFixup for Sequoia), not the Tahoe ones.
     SEQ_VERIFIED="24H23 24H241"   # checked offline as build pairs
     SEQ_NEXT="24H32 24H230 24H232 24G419 24G517 24G824 24G830"   # checked offline; on the list from 0.7.0-alpha.2
-    SEQ_NEW="24H326"   # 15.8.4, from its installer; on the list from 0.8.0-alpha.2
+    SEQ_NEW="24H326 24H350"   # 15.8.4 and 15.8.5, from their installers; on the list from 0.8.0-alpha.2
     OS_MINOR=$(echo "$OS_VER" | cut -d. -f2)
     if echo " $SEQ_VERIFIED " | grep -q " $OS_BUILD "; then
         pass "macOS $OS_VER ($OS_BUILD): supported by the Sequoia kexts. Users report AirDrop working on 15.8.1 to 15.8.3"
@@ -102,16 +102,20 @@ elif [ "${OS_MAJOR:-0}" = "15" ]; then
         BLOCKERS=$((BLOCKERS + 1))
     fi
 elif [ "${OS_MAJOR:-0}" = "14" ]; then
-    # The Sonoma kexts (test build): 14.8.9 checked offline, and 14.8.3, 14.8.4, 14.8.7 and 14.8.8 from 0.7.0-alpha.2.
+    # The Sonoma kexts (test build): 14.8.9 checked offline, 14.8.3, 14.8.4, 14.8.7 and 14.8.8 from 0.7.0-alpha.2, and
+    # 14.8.10 from 0.8.0-alpha.2.
     if [ "$OS_BUILD" = "23J220" ] || [ "$OS_BUILD" = "23J319" ] || [ "$OS_BUILD" = "23J520" ] || [ "$OS_BUILD" = "23J620" ]; then
         pass "macOS $OS_VER ($OS_BUILD): its Wi-Fi stack was checked offline and is supported by the Sonoma kexts from"
         warn "0.7.0-alpha.2; 0.7.0-alpha.1 and older keep AirDrop off here. See the bluetoothd check below."
+    elif [ "$OS_BUILD" = "23J643" ]; then
+        pass "macOS $OS_VER ($OS_BUILD): its Wi-Fi stack was checked offline and is supported by the Sonoma kexts from"
+        warn "0.8.0-alpha.2; 0.8.0-alpha.1 and older keep AirDrop off here. See the bluetoothd check below."
     elif [ "$OS_BUILD" = "23J631" ]; then
         pass "macOS $OS_VER ($OS_BUILD): supported by the Sonoma kexts. Their Wi-Fi stack was checked offline, but Sonoma"
         pass "isn't confirmed working on hardware yet, so please report your result. Use the Sonoma ForbiddenItlwm and BTLEAdvFixup."
     else
-        warn "macOS $OS_VER ($OS_BUILD): only Sonoma 14.8.3, 14.8.4, 14.8.7, 14.8.8 and 14.8.9 are checked. On this build the Sonoma kext keeps AirDrop off"
-        warn "(normal Wi-Fi may still work). Updating to 14.8.9 is the way to get AirDrop on Sonoma."
+        warn "macOS $OS_VER ($OS_BUILD): only Sonoma 14.8.3, 14.8.4 and 14.8.7 to 14.8.10 are checked. On this build the Sonoma kext keeps AirDrop off"
+        warn "(normal Wi-Fi may still work). Updating to 14.8.10 is the way to get AirDrop on Sonoma."
     fi
 elif [ "${OS_MAJOR:-0}" = "13" ]; then
     # The Ventura kexts: 13.7.8 (22H730) tested on hardware (AirDrop and Continuity Camera work from 0.8.0-alpha.1).
@@ -127,7 +131,7 @@ elif [ "${OS_MAJOR:-0}" = "26" ]; then
     warn "unless you add -itlawdlanybuild, which risks a kernel panic. Please report this build so it can be checked."
     BLOCKERS=$((BLOCKERS + 1))
 else
-    fail "AirDrop is only built for macOS 26 (Tahoe), 15.8 (Sequoia), 14.8.9 (Sonoma) and 13.7.8 (Ventura). Tested on $TESTED_VERSION ($TESTED_BUILD)."
+    fail "AirDrop is only built for macOS 26 (Tahoe), 15.8 (Sequoia), 14.8 (Sonoma) and 13.7.8 (Ventura). Tested on $TESTED_VERSION ($TESTED_BUILD)."
     BLOCKERS=$((BLOCKERS + 1))
 fi
 
@@ -364,7 +368,7 @@ if [ -r "$BTD" ] && command -v perl >/dev/null 2>&1; then
             @randomAddress = (n("83b88002000003772331ffe8148fdaff"), n("83b88002000003772390909090909090"));
             @extendedConnection = (n("410fb6ffe895a4dbff"), n("31ffffc7e895a4dbff"));
         } elsif ($ENV{BT_SET} eq "sequoia") {
-            # 15.8 to 15.8.3, the 15.7.x set (15.7.3, 15.7.8, 15.7.9), and two patterns for 15.8.4. Only one set can match a given bluetoothd.
+            # 15.8 to 15.8.3, the 15.7.x set (15.7.3, 15.7.8, 15.7.9), and two patterns for 15.8.4 and later. Only one set can match a given bluetoothd.
             @advertising = (n("84c00f8438010000e8104cf9ff488b084889c7ff91c00700004189c6") + n("84c00f8438010000e8c04cf9ff488b084889c7ff91c00700004189c6"),
                             n("84c0909090909090e8104cf9ff488b084889c7b801000000904189c6") + n("84c0909090909090e8c04cf9ff488b084889c7b801000000904189c6"));
             @scanning = (n("84c00f8438010000e8ba4ef9ff488b084889c7ff91480800004189c6") + n("84c00f8438010000e86a4ff9ff488b084889c7ff91480800004189c6"),

@@ -27,7 +27,7 @@ def table(name):
 
 
 SETS = {s: [(n, table('irk%sFind%s' % (n, s)), table('irk%sReplace%s' % (n, s))) for n in ('Add', 'Remove', 'Clear')]
-        for s in ('2671', '2673', '158', '1584', '15789', '1573', '14889', '1487', '1378')}
+        for s in ('2671', '2673', '2674', '158', '1584', '15789', '1573', '14889', '1487', '1378')}
 for s, rows in SETS.items():
     for n, f, r in rows:
         assert len(f) == len(r) == 12, (s, n)
@@ -87,7 +87,7 @@ for path in binaries:
             '%s: %s sub-op %d not written' % (path, n, SUBOP[n])
         assert b'\xbf\xe9\x00\x00\x00' in body, '%s: %s does not send vendor id 0xe9' % (path, n)
     assert slots[1] == slots[0] + 8 and slots[2] == slots[0] + 16, 'slots not add/remove/clear in a row'
-    if matched[0] not in ('2671', '2673'):
+    if matched[0] not in ('2671', '2673', '2674'):
         names = {'1487': ['0'], '14889': ['1'], '1573': ['2'], '15789': ['3'], '158': ['4', '5'], '1378': ['6'], '1584': ['7']}
         candidates = [(suffix, table('irkVscPort' + suffix + 'Find'), table('irkVscPort' + suffix + 'Replace'))
                       for suffix in names[matched[0]]]
