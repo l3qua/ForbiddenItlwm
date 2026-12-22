@@ -14,6 +14,9 @@ namespace ItlAWDL {
 // (a majority of the 12) name the station's channel: macOS then spends most of its AWDL time there, as in the RTG
 // plan above (10 of 12). Infra Priority and Data + Infra plans put the station's channel in at most 4 of the 12
 // (e.g. "153 153 149 0 0 0 0 153 6 153 149 153 0 0 0 153"). No band, channel or width is assumed.
+// The plan alone isn't enough: with the router on AWDL's own channel (149), a plain AirDrop's Data + Infra Idle plan
+// names it in 11 of the 12, and moving the listener takes the sending peer's station and Block Ack session away
+// mid-transfer (2026-12-22, router on 149). So macOS must also have a real-time session open (AWDLRealTime.hpp).
 constexpr unsigned kRtgShareAwdlEntries = 12;
 // The plan must hold this long before the listener moves over (macOS can flip Data / Infra Priority every 0.5 s),
 // and be gone this long before it moves back. Transitions are at least kRtgShareGapUS apart, except a safety
@@ -41,6 +44,7 @@ enum : uint32_t {
     kRtgWhyStation = 0x4,    // not associated
     kRtgWhyWidth = 0x8,      // net80211 reports a station width this code doesn't know
     kRtgWhyUnusable = 0x10,  // the station's channel is DFS, no-IR or inactive (regulatory), or outside the schedule format
+    kRtgWhySession = 0x40,   // macOS has no real-time session open (its traffic registration)
     kRtgWhyBusy = 0x20,      // a move, a second-channel visit or a session is in the way (tried again next tick)
 };
 

@@ -36,6 +36,7 @@ harness = f'''
 #include <cstdio>
 #include <cstring>
 #include <AWDLRtgShare.hpp>
+#include <AWDLRealTime.hpp>
 
 enum class RtgStep {{ Normal, Share, Hold, Unshare }};
 enum {{ IEEE80211_S_INIT = 0, IEEE80211_S_RUN = 4 }};
@@ -63,6 +64,15 @@ static uint32_t awdlCoexRtgPlanEntries = 0;
 static uint64_t awdlCoexRtgLastUS = 0;
 static ItlAWDL::RtgShareHold awdlCoexRtgHold;
 static unsigned publishCalls = 0;
+static ItlAWDL::RealTimePeers awdlRealTimePeers;
+static void session(bool open) {{
+    ItlAWDL::TrafficRegistration r{{}};
+    const uint8_t peer[6] = {{2, 0, 0, 0, 0, 1}};
+    memcpy(r.peer, peer, 6);
+    r.service = ItlAWDL::kRealTimeGroupService;
+    r.active = open;
+    (void)awdlRealTimePeers.apply(r);
+}}
 
 static int mockRtgWidth = 80;
 static bool mockChannelUsable = true;
@@ -96,6 +106,7 @@ static void resetState() {{
     awdlCoexRtgPlanEntries = 0;
     awdlCoexRtgLastUS = 0;
     awdlCoexRtgHold.reset();
+    session(true);
     mockRtgWidth = 80;
     mockChannelUsable = true;
     mockPlanOk = true;
@@ -108,6 +119,25 @@ int main() {{
     iwx_node bss{{&phy}};
     iwx_softc sc{{{{&bss, IEEE80211_S_RUN}}, 1}};
     bool safety = false;
+
+    // 0. Router on AirDrop's channel: the plan of a plain AirDrop (2026-12-22) doesn't move the listener, however
+    // long it holds; the same plan with a real-time session does; and once shared, the session's end moves it back.
+    resetState();
+    session(false);
+    ch36.ch = 149;
+    const uint8_t airdrop149[16] = {{149, 149, 149, 149, 149, 149, 149, 149, 6, 149, 149, 149, 149, 149, 149, 149}};
+    memcpy(mockPlan, airdrop149, 16);
+    for (uint64_t t = 1000000ULL; t < 60000000ULL; t += 100000ULL)
+        assert(awdlCoexRtgDecide(&sc, t, &safety) == RtgStep::Normal);
+    assert(awdlCoexRtgWhy == ItlAWDL::kRtgWhySession && awdlCoexRtgPlanEntries == 11);
+    session(true);
+    assert(awdlCoexRtgDecide(&sc, 60000000ULL, &safety) == RtgStep::Normal);
+    assert(awdlCoexRtgDecide(&sc, 60000000ULL + ItlAWDL::kRtgShareEnterUS, &safety) == RtgStep::Share);
+    awdlCoexPhyShared = true;
+    session(false);
+    assert(awdlCoexRtgDecide(&sc, 70000000ULL, &safety) == RtgStep::Hold);
+    assert(awdlCoexRtgDecide(&sc, 70000000ULL + ItlAWDL::kRtgShareLeaveUS, &safety) == RtgStep::Unshare && !safety);
+    ch36.ch = 36;
 
     // 1. Prime awdlCoexRtgHold to want == true while gapOk is false (deferred share).
     resetState();

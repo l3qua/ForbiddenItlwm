@@ -23475,6 +23475,8 @@ static RtgStep awdlCoexRtgDecide(struct iwx_softc *sc, uint64_t now, bool *safet
     awdlCoexRtgPlanEntries = planOk && station ? ItlAWDL::awdlEntriesNaming(plan, station) : 0;
     if (!planOk || !ItlAWDL::rtgSharePlan(plan, station))
         why |= ItlAWDL::kRtgWhyPlan;
+    if (!awdlRealTimePeers.count())
+        why |= ItlAWDL::kRtgWhySession;
     const bool want = awdlCoexRtgHold.update(!why, now);
     if (why != awdlCoexRtgWhy) {
         awdlCoexRtgWhy = why;
