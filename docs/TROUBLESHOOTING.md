@@ -110,6 +110,8 @@ Fixed in 0.5.1-test1 ([#7](https://github.com/retropineaple/ForbiddenItlwm/issue
 
 From 0.6.0 the driver counts what happens to macOS's scan requests (#20, #24, #45). After the list has looked wrong for a while, run `ioreg -l -w0 | grep -E '"ItlwmScan(Stats|StatsSTA|Last)"'` and post the output with your report. It holds counts only, no network names. On Sonoma, `ItlwmScanStats` exists from 0.6.0-beta.1 (0.6.0-alpha.1 had no counters there).
 
+**On an older card (7000, 8000 or 9000 series, such as the AC 9560), if the list fills once and then stays empty** ([#170](https://github.com/retropineaple/ForbiddenItlwm/issues/170)): from 0.8.0-alpha.2 the driver stops a scan that the card never finishes and starts a new one. When that has happened, `ioreg -l -w0 | grep ItlwmScanStuck` shows how often: `stopped` is the number of such scans, `finished` how many of the new ones ended normally. Please include the line in a report.
+
 ## The Wi-Fi menu or the Wi-Fi settings are slow
 
 In a busy area, with many networks in range, the Wi-Fi menu and System Settings → Wi-Fi can take seconds to minutes to refresh ([#64](https://github.com/retropineaple/ForbiddenItlwm/issues/64)).

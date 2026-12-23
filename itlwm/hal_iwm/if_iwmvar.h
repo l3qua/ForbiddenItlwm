@@ -126,6 +126,7 @@
 
 #include "rs.h"
 #include <ItlAWDLTargets.hpp>
+#include <ScanWatch.hpp>
 #if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
 #include <AWDLIwmReceive.hpp>
 #endif
@@ -541,6 +542,7 @@ struct iwm_softc {
 	struct task		init_task; /* NB: not reference-counted */
 //	struct refcnt		task_refs;
 	struct task		newstate_task;
+	struct task		scan_task;
 	enum ieee80211_state	ns_nstate;
 	int			ns_arg;
 
@@ -662,6 +664,7 @@ struct iwm_softc {
 	int sc_rx_ba_sessions;
 
 	int sc_scan_last_antenna;
+	ItlScanWatch::Watch sc_scan_watch;
 
 	int sc_fixed_ridx;
 

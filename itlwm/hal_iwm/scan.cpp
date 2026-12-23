@@ -1037,6 +1037,7 @@ iwm_scan(struct iwm_softc *sc)
         ieee80211_setmode(ic, IEEE80211_MODE_AUTO);
     
     sc->sc_flags |= IWM_FLAG_SCANNING;
+    sc->sc_scan_watch.begin(false);
 #if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
     // -itlawdlunassoc: remember when this firmware scan started so a lost
     // scan-complete notification (leaves IWM_FLAG_SCANNING set forever) can be
@@ -1086,6 +1087,7 @@ iwm_bgscan(struct ieee80211com *ic)
     }
     
     sc->sc_flags |= IWM_FLAG_BGSCAN;
+    sc->sc_scan_watch.begin(true);
     return 0;
 }
 
