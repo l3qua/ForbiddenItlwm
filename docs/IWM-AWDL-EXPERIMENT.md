@@ -1,6 +1,6 @@
 # iwm AWDL experiment
 
-The shared listener requires DQA and one of these exact profiles.
+The shared listener requires DQA and one of the hardware families and firmware images under [Family-based eligibility](#family-based-eligibility). It doesn't check PCI or subsystem IDs. These are the two cards the results below come from:
 
 | Device | PCI | Subsystem | Bundled firmware | RX path |
 | --- | --- | --- | --- | --- |
@@ -61,6 +61,9 @@ passed on channel 48. Both receipts matched SHA-256, with paired
 gateway reply during the transfers.
 
 AC 9560 was not tested locally in this qualification. Its previously force-only firmware profile is now eligible under the normal opt-in.
+tfytdyit then ran the merged build on an AC 9560 (`8086:a370`, Tahoe 26.7.4, channel 149)
+without force: 158 MB from Mac to iPad at 1.24 MB/s, no firmware faults. The other direction
+wasn't tested again.
 Unknown profiles remain blocked by default. The existing explicit force
 override bypasses these checks. No iwx hardware was tested.
 
