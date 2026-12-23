@@ -8,24 +8,38 @@
 static void checkProfiles()
 {
     using namespace ItlIwmAWDL;
-    constexpr auto legacy = profile(0x8086, 0x24f3, 0x8086, 0x0050);
-    constexpr auto mq = profile(0x8086, 0x9df0, 0x8086, 0x0264);
-    assert(legacy == Profile::Legacy8000 && mq == Profile::MQ9000);
-    assert(profile(0, 0x24f3, 0x8086, 0x0050) == Profile::Unsupported);
-    assert(profile(0x8086, 0x24f3, 0, 0x0050) == Profile::Unsupported);
-    assert(profile(0x8086, 0x24f3, 0x8086, 0x0264) == Profile::Unsupported);
-    assert(profile(0x8086, 0x9df0, 0x8086, 0x0050) == Profile::Unsupported);
+    constexpr auto legacy = profile(true, false);
+    constexpr auto mq = profile(false, true);
+    assert(legacy == Profile::Legacy8000);
+    assert(mq == Profile::MQ9000);
+    assert(profile(false, false) == Profile::Unsupported);
+    assert(profile(true, true) == Profile::Unsupported);
     assert(firmwareMatches(legacy, "iwm-8000C-36", "36.ca7b901d.0"));
     assert(firmwareMatches(mq, "iwm-9000-46", "46.4e1ceb39.0"));
     assert(!firmwareMatches(legacy, "iwm-9000-46", "46.4e1ceb39.0"));
     assert(!firmwareMatches(mq, "iwm-8000C-36", "36.ca7b901d.0"));
-    assert(!firmwareMatches(legacy, "iwm-8265-36", "36.ca7b901d.0"));
+    assert(firmwareMatches(legacy, "iwm-8265-36", "36.ca7b901d.0"));
+    assert(firmwareMatches(mq, "iwm-9260-46", "46.4e1ceb39.0"));
+
+    // Reject cross-family firmware and unexpected releases.
+    assert(!firmwareMatches(mq, "iwm-8265-36", "36.ca7b901d.0"));
+    assert(!firmwareMatches(legacy, "iwm-9260-46", "46.4e1ceb39.0"));
+    assert(!firmwareMatches(legacy, "iwm-8265-36", "36.ca7b901d.1"));
+    assert(!firmwareMatches(mq, "iwm-9260-46", "46.4e1ceb39.1"));
+    assert(!firmwareMatches(mq, "iwm-9000-46", "46.4e1ceb39.1"));
+
+    // Unknown images, older families and incomplete metadata.
+    assert(!firmwareMatches(legacy, "iwm-7265-17", "36.ca7b901d.0"));
+    assert(!firmwareMatches(mq, "iwm-unknown-46", "46.4e1ceb39.0"));
+    assert(!firmwareMatches(Profile::Unsupported, "iwm-9000-46", "46.4e1ceb39.0"));
+    assert(!firmwareMatches(legacy, nullptr, "36.ca7b901d.0"));
+    assert(!firmwareMatches(mq, "iwm-9000-46", nullptr));
     assert(!firmwareMatches(legacy, "iwm-8000C-36", "36.ca7b901d.1"));
     assert(!firmwareMatches(legacy, nullptr, nullptr));
     for (unsigned bits = 0; bits < 8; ++bits) {
         bool fam = bits & 1, multi = bits & 2, dqa = bits & 4;
         assert(capabilitiesMatch(legacy, fam, multi, dqa) == (fam && !multi && dqa));
-        assert(capabilitiesMatch(mq, fam, multi, dqa) == (multi && dqa));
+        assert(capabilitiesMatch(mq, fam, multi, dqa) == (!fam && multi && dqa));
         assert(!capabilitiesMatch(Profile::Unsupported, fam, multi, dqa));
     }
 }

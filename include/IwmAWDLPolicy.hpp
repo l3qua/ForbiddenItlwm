@@ -5,31 +5,31 @@ namespace ItlIwmAWDL {
 
 enum class Profile { Unsupported, MQ9000, Legacy8000 };
 
-constexpr Profile profile(unsigned vendor, unsigned device, unsigned subvendor, unsigned subsystem)
+// Use the hardware family already identified by iwm_attach().
+constexpr Profile profile(bool family8000, bool family9000)
 {
-    if (vendor != 0x8086 || subvendor != 0x8086)
+    if (family8000 == family9000)
         return Profile::Unsupported;
-    if (device == 0x9df0 && subsystem == 0x0264)
-        return Profile::MQ9000;
-    if (device == 0x24f3 && subsystem == 0x0050)
-        return Profile::Legacy8000;
-    return Profile::Unsupported;
+    return family8000 ? Profile::Legacy8000 : Profile::MQ9000;
 }
 
-// Pair the image with its RX descriptor path. Other API 36 devices are untested.
+// Pair known firmware images and releases with their RX descriptor path.
+// 8265 and 9260 eligibility is experimental, pending hardware validation.
 inline bool firmwareMatches(Profile p, const char *image, const char *release)
 {
     if (!image || !release)
         return false;
     if (p == Profile::Legacy8000)
-        return !__builtin_strcmp(image, "iwm-8000C-36") && !__builtin_strcmp(release, "36.ca7b901d.0");
-    return p == Profile::MQ9000 && !__builtin_strcmp(image, "iwm-9000-46") &&
+        return (!__builtin_strcmp(image, "iwm-8000C-36") ||
+                !__builtin_strcmp(image, "iwm-8265-36")) && !__builtin_strcmp(release, "36.ca7b901d.0");
+    return p == Profile::MQ9000 && (!__builtin_strcmp(image, "iwm-9000-46") ||
+        !__builtin_strcmp(image, "iwm-9260-46")) &&
         !__builtin_strcmp(release, "46.4e1ceb39.0");
 }
 
 constexpr bool capabilitiesMatch(Profile p, bool family8000, bool mq, bool dqa)
 {
-    return dqa && ((p == Profile::MQ9000 && mq) ||
+    return dqa && ((p == Profile::MQ9000 && !family8000 && mq) ||
                    (p == Profile::Legacy8000 && family8000 && !mq));
 }
 

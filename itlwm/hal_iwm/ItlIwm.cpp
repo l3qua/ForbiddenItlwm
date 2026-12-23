@@ -137,9 +137,9 @@ attach(IOPCIDevice *device)
     }
     const bool awdlForceRequested = PE_parse_boot_argn("-itlawdliwmforce", &argument, sizeof(argument));
     if (awdlForceRequested || PE_parse_boot_argn("-itlawdliwm", &argument, sizeof(argument))) {
-        const auto profile = ItlIwmAWDL::profile(device->configRead16(kIOPCIConfigVendorID),
-            device->configRead16(kIOPCIConfigDeviceID), device->configRead16(kIOPCIConfigSubSystemVendorID),
-            device->configRead16(kIOPCIConfigSubSystemID));
+        const auto profile = ItlIwmAWDL::profile(
+            com.sc_device_family == IWM_DEVICE_FAMILY_8000,
+            com.sc_device_family == IWM_DEVICE_FAMILY_9000);
         const bool targetMatch = profile != ItlIwmAWDL::Profile::Unsupported;
         const bool firmwareMatch = ItlIwmAWDL::firmwareMatches(profile, com.sc_fwname, com.sc_fwver);
         const bool requiredFirmwareCaps = ItlIwmAWDL::capabilitiesMatch(profile,
@@ -148,7 +148,7 @@ attach(IOPCIDevice *device)
         awdlForceMode = awdlForceRequested;
         awdlDeviceMatch = targetMatch;
         awdlFirmwareMatch = firmwareMatch;
-        // Force mode bypasses the hardware and firmware compatibility allowlist,
+        // Force mode bypasses the hardware-family and firmware compatibility policy,
         // including the RX path/DQA capability gate. This is intentionally unsafe:
         // incompatible firmware may reject a command or restart. The iwm backend
         // and its software queue remain required because the implementation uses them.

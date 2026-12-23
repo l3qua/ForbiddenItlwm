@@ -13,7 +13,7 @@ The matching Linux firmware family may load a different build. The radio code re
 | --- | --- |
 | No iwm flags | Ordinary iwm station path |
 | `-itlawdliwm` | Add a native-address listener to the station's existing PHY binding and hand matching frames up to `awdl0` |
-| `-itlawdliwmforce` | Implies `-itlawdliwm`; bypasses PCI/subsystem, exact firmware-name/version, RX path/DQA and ROC feature allowlists for an unsafe attempt on any iwm-backed device. The iwm software queue, runtime channel/regulatory checks and macOS build verification still apply. |
+| `-itlawdliwmforce` | Implies `-itlawdliwm`; bypasses hardware-family, exact firmware-name/version, RX path/DQA and ROC feature checks for an unsafe attempt on any iwm-backed device. The iwm software queue, runtime channel/regulatory checks and macOS build verification still apply. |
 | `-itlawdliwm -itlawdliwmtx` | Add a listener station and dedicated DQA TX queue for fixed-channel sync and native data |
 | `-itlawdliwm -itlawdliwmroc` | On other AP channels, run a bounded receive experiment on permitted AWDL channels through the firmware's auxiliary station |
 | Above, plus `-itlawdliwmrocplan` | Follow macOS's requested AWDL channel plan using bounded auxiliary-channel visits even when the AP channel could use shared-channel listening; receive-only uses the listen mask, while TX/RX is additionally gated by the firmware TX mask |
@@ -60,7 +60,7 @@ passed on channel 48. Both receipts matched SHA-256, with paired
 `awdl0` traffic and completion records. Neither laptop lost a sampled
 gateway reply during the transfers.
 
-AC 9560 was not tested here. Its upstream force-only path is unchanged.
+AC 9560 was not tested locally in this qualification. Its previously force-only firmware profile is now eligible under the normal opt-in.
 Unknown profiles remain blocked by default. The existing explicit force
 override bypasses these checks. No iwx hardware was tested.
 
@@ -191,3 +191,38 @@ The full `tools/test_awdl.py` run stopped at the Bluetooth advertising-pattern c
 - `Unopcoooo`'s API-46 AC 9560 branch documents transfer tests with exclusive access to the radio. This branch uses the station's existing binding for coexistence. [AC 9560 preview](https://github.com/Unopcoooo/YammyItlwm/blob/fdcb43a01671856adf6d8ea5c93611f867d17bd8/docs/awdl-status.md)
 - The auxiliary visit uses the legacy AUX ROC command layout described in Intel's Linux driver and explored by Unopcoooo. The current channel map is queried with `MCC_SOURCE_GET_CURRENT`, intersected with the channel permissions already known to iwm, and cleared on firmware country updates. [Linux firmware API](https://github.com/torvalds/linux/blob/v6.1/drivers/net/wireless/intel/iwlwifi/fw/api/time-event.h) · [Linux managed station use](https://github.com/torvalds/linux/blob/v6.1/drivers/net/wireless/intel/iwlwifi/mvm/mac80211.c#L3481-L3738) · [YammyItlwm AUX command and event implementation](https://github.com/Unopcoooo/YammyItlwm/blob/fdcb43a01671856adf6d8ea5c93611f867d17bd8/itlwm/awdl/AuxRoc.hpp)
 - ForbiddenItlwm's current `ItlIwx` and native AWDL bridge are the reference for receive layout, the sync builder and data queue handoff. The port keeps the existing source notices and firmware redistribution license. [Upstream base](https://github.com/retropineaple/ForbiddenItlwm/tree/8c3b07bedde53e73c0057788579cb8b87ff60b49)
+
+## Family-based eligibility
+
+The iwm AWDL opt-in uses the hardware family identified by
+iwm_attach(), rather than an additional PCI/subsystem allowlist.
+
+| Hardware | Firmware image | Required release | RX path |
+| --- | --- | --- | --- |
+| AC8260 | iwm-8000C-36 | 36.ca7b901d.0 | Legacy |
+| AC8265 | iwm-8265-36 | 36.ca7b901d.0 | Legacy |
+| AC9260 | iwm-9260-46 | 46.4e1ceb39.0 | MQ |
+| AC9461/9462/9560 | iwm-9000-46 | 46.4e1ceb39.0 | MQ |
+
+DQA support and consistent family/RX capabilities are required.
+Unknown firmware images, releases and older hardware families
+remain ineligible under the normal opt-in.
+
+Use -itlawdliwm and -itlawdliwmtx for shared-channel TX/RX.
+The force override is not required for eligible profiles.
+Regulatory checks and macOS build verification remain active.
+
+AC8260 and AC9461 have prior local hardware validation.
+AC9560 has upstream experimental hardware testing.
+AC8265, AC9260 and AC9462 are experimental eligibility additions,
+not hardware-qualified devices.
+
+The expanded eligibility unit tests passed on ARM64 and x86_64
+with AddressSanitizer and UndefinedBehaviorSanitizer.
+The x86_64 regression suite completed on macOS 26.7.5 (25G450),
+with localKeys and irkList binary-pattern checks skipped in the
+final run. Earlier runs passed localKeys but reproduced the
+pre-existing irkList pattern mismatch.
+
+These results do not establish live firmware compatibility on
+untested hardware or validate standalone/multi-channel operation.
