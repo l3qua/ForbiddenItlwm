@@ -149,6 +149,7 @@ extern bool itlAWDLDefaults();
 #include <AWDLRxDup.hpp>
 #include <AWDLSchedRestart.hpp>
 #include <BssAmsdu.hpp>
+#include <StationTxStats.hpp>
 #include <net/if_llc.h>
 #include <AWDLSlotDiag.hpp>
 #include <AWDLFrameDump.hpp>
@@ -510,6 +511,8 @@ static bool bssAmsduTx;
 static uint32_t bssAmsduTxSent, bssAmsduTxSubframes, bssAmsduTxMaxSubf, bssAmsduTxLastLen,
     bssAmsduTxTlcUpdates, bssAmsduTxTlcSize, bssAmsduTxTlcTids, bssAmsduTxPeerMaxMpdu,
     bssAmsduTxMapSize, bssAmsduTxMapFallback, bssAmsduTxMapBudget;
+// The Mac's own sends to the router: sessions, packets per group, resends and rate (ITLStationTx, #191).
+static ItlStationTx::Stats stationTx;
 // The station's receive Block Ack sessions (sc_rx_ba_sessions, mirrored for ITLRxBaSessions): the firmware's
 // receive sessions are one pool for the station and every AWDL peer, so the key shows them side by side.
 static uint32_t itlStationRxBa;
@@ -6241,6 +6244,7 @@ iwx_ba_task(void *arg)
             ba->ba_winend = (ba->ba_winstart + ba->ba_winsize - 1) & 0xfff;
             ba->ba_timeout_val = 0;
             ieee80211_addba_resp_accept(ic, ni, tid);
+            stationTx.opened(tid, qid, ring->ring_count);
             XYLog("%s tx queue alloc succeed qid=%d ssn=%d\n", __FUNCTION__, qid, ba->ba_winstart);
         out:
             if (generation != sc->sc_generation) {
@@ -6248,9 +6252,11 @@ iwx_ba_task(void *arg)
                 return;
             }
             that->iwx_nic_unlock(sc);
-            if (err)
+            if (err) {
+                stationTx.refused(tid, qid < 0 ? qid : err);
                 ieee80211_addba_resp_refuse(ic, ni, tid,
                                             IEEE80211_STATUS_UNSPECIFIED);
+            }
             sc->ba_tx.start_tidmask &= ~(1 << tid);
         } else if (iwx_mld_api(sc) && (sc->ba_tx.stop_tidmask & (1 << tid))) {
             (void)that->iwx_flush_sta_tids(sc, IWX_STATION_ID, 1U << tid);
@@ -6349,6 +6355,7 @@ iwx_ampdu_tx_start(struct ieee80211com *ic, struct ieee80211_node *ni, uint8_t t
         return EBUSY;
     }
     
+    stationTx.asked(tid);
     sc->ba_tx.start_tidmask |= (1 << tid);
     that->iwx_add_task(sc, systq, &sc->ba_task);
     return EBUSY;
@@ -6368,6 +6375,7 @@ iwx_ampdu_tx_stop(struct ieee80211com *ic, struct ieee80211_node *ni, uint8_t ti
     if (ba->ba_state != IEEE80211_BA_AGREED) {
         return;
     }
+    stationTx.stopped(tid);
 
     if (iwx_mld_api(sc)) {
         if (sc->ba_tx.stop_tidmask & (1 << tid))
@@ -7165,6 +7173,17 @@ static bool bssAmsduTxSerialize(void *, void *, OSSerialize *serializer)
              bssAmsduTxPeerMaxMpdu, bssAmsduTxMapSize, bssAmsduTxMapFallback, bssAmsduTxMapBudget,
              bssAmsduTxSent, bssAmsduTxSubframes, bssAmsduTxMaxSubf, bssAmsduTxLastLen);
     OSString *str = OSString::withCString(buf);
+    if (!str)
+        return false;
+    const bool ok = str->serialize(serializer);
+    str->release();
+    return ok;
+}
+static bool stationTxSerialize(void *, void *, OSSerialize *serializer)
+{
+    static char text[2048];   // too big for the kernel stack, like the log rings above
+    ItlStationTx::format(stationTx, text, sizeof(text));
+    OSString *str = OSString::withCString(text);
     if (!str)
         return false;
     const bool ok = str->serialize(serializer);
@@ -14790,6 +14809,9 @@ iwx_rx_tx_cmd_single(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
         awdlTxLog("single-frame firmware completion queue %d status %d\n", awdlMonitorQueue, status);
     }
     txfail = (status != IWX_TX_STATUS_SUCCESS);
+    if (!coexFrame && ic->ic_opmode == IEEE80211_M_STA && txd->type == IEEE80211_FC0_TYPE_DATA)
+        stationTx.single(stationTx.tidOfQueue(tx_resp->tx_queue), !txfail, tx_resp->failure_frame,
+                         le32toh(tx_resp->initial_rate));
     
     if (txfail) {
         // Unanswered probes are expected and would flush the startup log.
@@ -14950,6 +14972,7 @@ iwx_rx_tx_ba_notif(struct iwx_softc *sc, struct iwx_rx_packet *pkt, struct iwx_r
 
     bool coexReclaimed = false, coexNotified = false;
     ItlAWDL::PeerSlot *peerReclaimed = nullptr;   // a further slot whose aggregation queue just drained some
+    bool stationCounted = false;   // the report's packet counts are for all its queues together
     /* Free per TID */
     for (i = 0; i < le16toh(ba_res->tfd_cnt); i++) {
         struct iwx_compressed_ba_tfd *ba_tfd = &ba_res->tfd[i];
@@ -14991,6 +15014,11 @@ iwx_rx_tx_ba_notif(struct iwx_softc *sc, struct iwx_rx_packet *pkt, struct iwx_r
             awdlKickTransmit = true;
         }
 
+        if (!awdlBaQueue && !coexQueue && !stationCounted && ba_res->sta_id == IWX_STATION_ID) {
+            stationCounted = true;
+            stationTx.group(stationTx.tidOfQueue(qid), le16toh(ba_res->txed), le16toh(ba_res->done), ba_res->retry_cnt,
+                            le32toh(ba_res->tx_rate));
+        }
         // Only progress on a station queue says the station's transmit path is alive.
         if (!awdlBaQueue && !coexQueue &&
             int(IWX_AGG_SSN_TO_TXQ_IDX(le16toh(ba_tfd->tfd_index), ring->ring_count)) != ring->tail)
@@ -17748,6 +17776,8 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
     if (++ring->queued > ring->hi_mark) {
 //        XYLog("%s sc->qfullmsk is FULL qid=%d ring->cur=%d ring->queued=%d\n", __FUNCTION__, ring->qid, ring->cur, ring->queued);
         sc->qfullmsk.set(ring->qid);
+        if (monitorQueue < 0)
+            ++stationTx.queueFull;
     }
     
 #ifdef AIRPORT_WCL
@@ -26253,6 +26283,7 @@ iwx_init(struct _ifnet *ifp)
     int err, generation;
     int i;
 
+    stationTx.reset();
     memset(sc->sc_tid_data, 0, sizeof(sc->sc_tid_data));
     for (i = 0; i < ARRAY_SIZE(sc->sc_tid_data); i++) {
         sc->sc_tid_data[i].qid = IWX_INVALID_QUEUE;
@@ -29786,6 +29817,10 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         timeout_set(&rfkillPollTimer, rfkillPollTimeout, sc);
         rfkillReportPower = PE_parse_boot_argn("-itlwmrfkillpower", &dummy, sizeof(dummy));
         bssAmsduTx = PE_parse_boot_argn("-itlwmamsdutx", &dummy, sizeof(dummy));
+        if (OSSerializer *live = OSSerializer::forTarget(nullptr, stationTxSerialize)) {
+            IORegistryEntry::getRegistryRoot()->setProperty("ITLStationTx", live);
+            live->release();
+        }
         if (bssAmsduTx) {
             if (OSSerializer *live = OSSerializer::forTarget(nullptr, bssAmsduTxSerialize)) {
                 IORegistryEntry::getRegistryRoot()->setProperty("ITLBssAmsduTx", live);

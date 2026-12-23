@@ -233,6 +233,13 @@ Seen on one laptop on battery ([#134](https://github.com/retropineaple/Forbidden
 - A fast-rising `ITLAWDLCoexCountryNotices`, with `ITLAWDLCoexAdded` flipping between Yes and No, means the firmware is restarting around the listener. Boot without the `-itlawdl*` flags (from 0.7.0-alpha.2, with `-itlawdloff`) to confirm the station works on its own, then report it.
 - **Wi-Fi keeps dropping and reconnecting while the AirDrop flags are on:** remove `-itlawdlcoexmulti` and keep the rest (from 0.7.0-alpha.2, where it's a default, add `-itlawdlnocoexmulti` instead). The listener then stays on your Wi-Fi network's channel instead of its own, and Wi-Fi stays stable (#16). iPhone → Mac still uses block ack in this setup (about 5 MB/s); Mac → iPhone is slower. `ITLAWDLCoexAddsAfterRestart` rising means the firmware is restarting underneath.
 - **Before 0.6.0, removing `-itlawdlcoexmulti` was also the advice where channel 149 isn't available (#29).** From 0.6.0 keep it: the listener follows the iPhone onto 44, and the same-channel fix ([PR #47](https://github.com/retropineaple/ForbiddenItlwm/pull/47)) only works with it (#63).
+- **Uploads are much slower than downloads** (#191): from 0.8.0-alpha.2, start a large upload and run this while it's going:
+
+  ```bash
+  ioreg -l -w0 | grep ITLStationTx
+  ```
+
+  `tid0` is normal traffic. `sent` divided by `groups` is how many packets go out together; on a fast link that should be well above 1. If `alone` rises instead of `groups`, or it says `no session asked for`, every packet goes out by itself, and that is what limits the upload. `rate` is the last rate and channel width used. `acked` stays a few percent below `sent` on a healthy link too, so don't read the difference as lost packets. Please include the line in a report.
 - Use USB tethering from the iPhone to get online while you test.
 
 ## iMessage or other Apple services don't work over Wi-Fi
