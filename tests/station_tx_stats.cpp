@@ -53,7 +53,7 @@ int main() {
     for (unsigned n = 0; n < 5; ++n)
         no.single(no.tidOfQueue(2), true, 0, 0x1314);
     assert(has(no, "tid0 up queue=2/256 asked=1 opened=1 failed=0(0)") && has(no, "groups=0") && has(no, "alone=5;"));
-    // The driver can still refuse after the queue was opened; then nothing uses it.
+    // Refused after it was opened: nothing uses the queue any more.
     no.refused(0, -1);
     assert(has(no, "tid0 down") && has(no, "opened=1 failed=1(-1)") && no.tidOfQueue(2) == kTids);
     ++cases;
