@@ -174,6 +174,7 @@ The iwm AWDL backend is opt-in and changes nothing unless enabled. It is only in
 | `-itlawdliwmawsync` | Learns the peer's availability windows from received AWDL sync frames and defers TX outside them |
 | `-itlawdliwmrate54` | Uses 54 Mbps for AWDL unicast data instead of the conservative default |
 | `-itlawdliwmht` | Allows HT rates for AWDL unicast data (with `-itlawdliwmrate54`) |
+| `-itlawdliwm2x2` | With `-itlawdliwmht`: sends AWDL unicast data over both antennas (HT MCS 15 instead of 7), on cards with two. On tfytdyit's AC 9560, Mac to iPad went from 1.88 to 2.48 MB/s ([PR #184](https://github.com/retropineaple/ForbiddenItlwm/pull/184)). On a 2.4 GHz network it also uses the antenna Bluetooth shares |
 | `-itlawdliwmvo` | Puts AWDL data in the VO access category; EDCA TXOP defaults to 3008 us |
 | `-itlwtxop=N` | Sets the EDCA TXOP in microseconds (1..8160); requires `-itlawdliwmvo` |
 | `-itlawdliwmba` | Sends AWDL data on the aggregation queue (TID 7) and reclaims completions from Block Ack notifications. **Warning (AC 9560):** AWDL TX aggregation on this queue can end in a firmware software error (`firmware-sw-error`, `ITLAWDLCoexFaults=1`, `Stage=firmware-fault-disabled`) that keeps Wi-Fi down until a reboot. Seen with enlarged aggregate limits (16 frames / 8 ms) and once at the default 8-frame limit after ~11k frames |
