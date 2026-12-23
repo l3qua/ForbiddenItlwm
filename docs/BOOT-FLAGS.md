@@ -164,7 +164,7 @@ These restore earlier behaviour, for A/B testing only. Leave them off.
 
 ## iwm (Intel 9xxx) AWDL test flags
 
-The iwm AWDL backend is opt-in and changes nothing unless enabled. Tested on AC 9560 (`-itlawdliwmforce -itlawdliwmtx -itlawstart itlwm_cc=CN`).
+The iwm AWDL backend is opt-in and changes nothing unless enabled. It is only in the Tahoe and Sequoia builds. With it, `-itlawdlunassoc` also keeps AirDrop available without a joined network. Tested on AC 9560 (`-itlawdliwmforce -itlawdliwmtx -itlawstart itlwm_cc=CN`).
 
 | Flag | Effect |
 | --- | --- |
