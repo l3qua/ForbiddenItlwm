@@ -268,6 +268,103 @@ int main() {
         }
         assert(k.calibrated && k.offset == 0 && !k.refuted && k.refutations == 0);
     }
+    // A refutation lasts while the peer's frames contradict the timing, then one more full sequence. On 2026-12-20 the
+    // last frames of a receive refuted it, and nothing but a chance new anchor brought it back 14.8 s later.
+    {
+        const uint8_t data7[16] = {149, 149, 149, 149, 36, 36, 36, 36, 6, 149, 149, 149, 36, 36, 36, 36};
+        uint8_t h[200];
+        PeerSyncInfo ti{};
+        assert(peerSyncFromAction(h, buildFrame(h, 400, 20, 16, data7), &ti));
+        const uint64_t E = 65536, SEQ = 16 * E, t1 = 40000000;
+        // A sync frame at `t`: the counters that go with it, so the anchor never jumps.
+        const auto sync = [&](PeerSchedule &r, uint64_t t) {
+            const uint64_t past = t - t1, first = 20 * 1024;    // extended AW 100 ends `first` after t1
+            const uint64_t k = past < first ? 0 : (past - first) / E + 1;
+            ti.awCounter = 400 + 4 * uint32_t(k);
+            ti.downCounterTU = uint16_t((first + k * E - past) / 1024);
+            r.note(ti, t, 149);
+        };
+        const auto entryAt = [&](const PeerSchedule &r, uint64_t t) { uint64_t in = 0; return r.eawAt(t, &in) % 16; };
+        // `us` of bulk receive from `t`, a frame every 60 us, sync frames about ten times a second; the peer sends in
+        // its away entries too when `everywhere`. Returns the time after it.
+        const auto receive = [&](PeerSchedule &r, uint64_t t, uint64_t us, bool everywhere) {
+            uint64_t nextSync = t;
+            for (const uint64_t end = t + us; t < end; t += 60) {
+                if (t >= nextSync) { sync(r, t); nextSync += 100000; }
+                if (everywhere || data7[entryAt(r, t)] == 149) r.notePeerFrame(t);
+            }
+            return t;
+        };
+        static PeerSchedule r; r.reset(); r.assumeZero = true;
+        sync(r, t1);
+        assert(r.known() && entryAt(r, t1 + 20 * 1024 + 5) == 101 % 16);
+        // A receive that keeps to its schedule never refutes it.
+        uint64_t t = receive(r, t1, 4 * SEQ, false);
+        assert(r.known() && !r.refuted && !r.refutations);
+        r.calibrated = false; r.clearEvidence();               // as in the recording: assumed, not calibrated
+        // Its last frames come in away entries too: refuted.
+        t = receive(r, t, SEQ, true);
+        assert(r.refuted && !r.known() && r.refutations == 1);
+        const uint32_t anchorsLost = r.decalibrations, calibrated = r.calibrations;
+        // Still sending in away entries: still refuted, sequence after sequence, and counted once.
+        // No offset fits a peer heard everywhere, and one that fits only its first few entries isn't taken.
+        for (unsigned n = 0; n < 60; ++n) {
+            t = receive(r, t, SEQ / 10, true);
+            assert(r.refuted && !r.known() && r.refutations == 1 && r.calibrations == calibrated);
+        }
+        // Quiet, only sync frames: usable again within two sequences, with the same anchor, and it pauses.
+        uint64_t back = 0;
+        for (uint64_t q = t; q < t + 4 * SEQ && !back; q += 100000) {
+            sync(r, q);
+            if (r.known()) back = q;
+        }
+        assert(back && back - t <= 2 * SEQ + 100000 && r.valid && r.decalibrations == anchorsLost);
+        unsigned pauses = 0;
+        for (uint64_t q = back; q < back + SEQ; q += 1000) pauses += r.shouldPause(q);
+        assert(pauses > 500 && pauses < 700);                 // 9 of 16 entries away, with the margins
+        // Not before a full sequence has passed, however quiet.
+        PeerSchedule w = r;
+        w.refuted = true; w.refutedUS = back; w.clearEvidence();
+        sync(w, back + SEQ - 100000);
+        assert(w.refuted);
+        sync(w, back + SEQ + 1000);
+        assert(!w.refuted && w.known());
+        // A few stray frames in away entries don't keep it out: the bar is the one that refutes it.
+        w.refuted = true; w.refutedUS = back + SEQ + 1000; w.clearEvidence();
+        w.checkedFrames = 199; w.awayFrames = 150; w.multipleAwayEntries = true;
+        assert(!w.contradicted());
+        w.checkedFrames = 200;
+        assert(w.contradicted());
+        w.multipleAwayEntries = false;
+        assert(!w.contradicted());
+        w.multipleAwayEntries = true; w.awayFrames = 20;
+        assert(!w.contradicted());
+        // A peer that keeps to another offset is calibrated to it after one sequence.
+        w.reset(); w.assumeZero = true;
+        sync(w, t1);
+        w.refuted = true; w.refutedUS = t1;
+        uint64_t next = t1;
+        for (uint64_t q = t1; q < t1 + 2 * SEQ; q += 60) {
+            if (q >= next) { sync(w, q); next += 100000; }
+            if (data7[(entryAt(w, q) + 5) % 16] == 149) w.notePeerFrame(q);
+            if (q < t1 + SEQ) assert(!w.calibrated && w.refuted);
+        }
+        assert(w.calibrated && w.offset == 5 && !w.refuted);
+        // Refuted by the last frames, then quiet at once, as in the recording: out for one full sequence, then back.
+        w.reset(); w.assumeZero = true;
+        sync(w, t1);
+        uint64_t q = t1;
+        for (; !w.refuted && q < t1 + SEQ; q += 60) w.notePeerFrame(q);
+        assert(w.refuted && !w.calibrated);
+        const uint64_t out = q;
+        for (q += 50000; q < out + SEQ - 60; q += 90000) { sync(w, q); assert(w.refuted && !w.known()); }
+        assert(q > out + SEQ / 2);
+        sync(w, q);
+        assert(!w.refuted && w.known());
+        // The refutation count survives a peer change; everything else starts over.
+        r.reset();
+        assert(r.refutations == 1 && !r.valid && !r.refuted && r.assumeZero && !r.sequenceChanges);
+    }
     {   // -itlschedsecond: channelAt names the peer's channel at a time, from its sequence; 0 while not known
         uint8_t two[16];
         for (unsigned k = 0; k < 16; ++k) two[k] = k == 10 || k == 11 ? 44 : 149;
