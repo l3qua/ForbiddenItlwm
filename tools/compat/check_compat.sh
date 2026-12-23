@@ -574,7 +574,7 @@ if [ -n "$MARKER" ]; then
     EXPERIMENTAL=""
     SIMULATION=""
     for t in $ARGS; do
-        case "$t" in itlsched*|-itlsched*|-btleadvnodupfilter|-itlawdlmultipeer|-itlawdlpeerhandoff|-itlawdlstatest|-itlawdlamsdurx) EXPERIMENTAL="$EXPERIMENTAL $t";; esac
+        case "$t" in itlsched*|-itlsched*|-btleadvnodupfilter|-itlawdlmultipeer|-itlawdlpeerhandoff|-itlawdlstatest|-itlawdlamsdurx|-itlawdlfakeranging) EXPERIMENTAL="$EXPERIMENTAL $t";; esac
         case "$t" in itlsim*|-itlsim*) SIMULATION="$SIMULATION $t";; esac
     done
     [ -n "$EXPERIMENTAL" ] && info "Experimental boot flags set:$EXPERIMENTAL. Mention them when you report a result."

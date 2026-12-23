@@ -1,6 +1,6 @@
 # Boot flags
 
-The Tahoe, Sequoia, Sonoma and Ventura builds use the same flags, except that WPA3 (`-itlwmnowpa3`, `-itlwmwpa3`), Wi-Fi 6 (`itlwm_he=1`), `itlwm_scanout`, `itlwm_lqmint`, `-itlscandiag`, `-itlwmlidwake`, `-itlwmrfkillpower` and `-itlawdlunassoc` work only in the Tahoe and Sequoia builds, and Instant Hotspot's `-btleadvlocalkeys` and `-btleadvirklist` are in all four builds but work only on Tahoe so far (untested on Sequoia and Sonoma; on Ventura joining the hotspot fails). Which ones you need depends on the version you install: 0.7.0-alpha.2 turns AirDrop's tested set on by itself, while 0.7.0-alpha.1 and earlier need the whole set in `boot-args`.
+The Tahoe, Sequoia, Sonoma and Ventura builds use the same flags, except that WPA3 (`-itlwmnowpa3`, `-itlwmwpa3`), Wi-Fi 6 (`itlwm_he=1`), `itlwm_scanout`, `itlwm_lqmint`, `-itlscandiag`, `-itlwmlidwake`, `-itlwmrfkillpower` and `-itlawdlunassoc` work only in the Tahoe and Sequoia builds, `-itlawdlfakeranging` works only in the Tahoe build, and Instant Hotspot's `-btleadvlocalkeys` and `-btleadvirklist` are in all four builds but work only on Tahoe so far (untested on Sequoia and Sonoma; on Ventura joining the hotspot fails). Which ones you need depends on the version you install: 0.7.0-alpha.2 turns AirDrop's tested set on by itself, while 0.7.0-alpha.1 and earlier need the whole set in `boot-args`.
 
 ## From 0.7.0-alpha.2
 
@@ -121,6 +121,16 @@ You only need this if the firmware picks up the wrong country, for example from 
 4. Check that macOS sees it: `ioreg -l -w0 | grep IO80211CountryCode` should show your two-letter code. `system_profiler SPAirPortDataType` may show the code as `<redacted>` instead, and its `Locale: Unknown` is normal with this driver.
 
 **Only set your own country.** `itlwm_cc` changes the country macOS uses, not the card's: the card keeps the rules it learned from nearby networks, so the code doesn't change which channels or transmit power the card allows. A code for another country still makes macOS plan for that country's channels. If they don't match what the card and your iPhone use, AirDrop can fall back to channel 6 and get very slow, or stop working. Use it only to correct a wrong country, never to unlock channels. Issues caused by another country's code won't be supported.
+
+### Apple Watch unlock (`-itlawdlfakeranging`)
+
+From 0.8.0-alpha.2, Tahoe build only, off by default ([#85](https://github.com/retropineaple/ForbiddenItlwm/issues/85); by Martin87-u and RumiDaNeko). With it, an Apple Watch can unlock the Mac from the lock screen. Reported working on an AX201 (26.7.4, Watch7,14 on watchOS 27.0.1) and an AX211 (26.7.3). Not tested on the project's hackintosh.
+
+**It is less secure than on a real Mac.** A real Mac measures the distance to the Watch with an encrypted time-of-flight exchange in the Broadcom card. Intel cards can't do that exchange with a Watch, so the driver tells macOS that the Watch is right there, and only does so when the Watch's last AirDrop-radio (AWDL) frame, at most 20 seconds old, was strong enough. Signal strength isn't a distance, and it can be faked or relayed: someone who relays the Watch's signals could unlock the Mac while you're away from it. Leave the flag out if that matters to you.
+
+- `itlrange_min_rssi=<dBm>` sets the weakest signal that still counts, from -120 to -20. The default is -68, roughly the same room. `-120` turns the check off, so the Mac unlocks however far away your Watch is, as long as the two can reach each other; use it only for a test.
+- It needs `-btleadv`, a macOS build on the [verified list](TESTED-HARDWARE.md#macos-builds) (it stays off with `-itlawdlanybuild` on others), and Auto Unlock set up in System Settings. The AX211 report also used `-btleadvlocalkeys -btleadvirklist`.
+- `ItlwmRanging` and `ItlwmRangingLast` in ioreg show the last signal strength and why an unlock was let through or blocked: `ioreg -l -w0 | grep -E '"ItlwmRanging(Last)?"'`
 
 ## Comparison flags
 

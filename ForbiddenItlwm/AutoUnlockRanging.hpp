@@ -19,8 +19,8 @@ namespace AutoUnlockRanging {
 constexpr unsigned kCapsMask = 132;
 
 void init(IOService *owner);
-void stop();
-void cleanup();
+void stop(IOService *owner);
+void cleanup(IOService *owner);
 bool enabled();
 void notePeerRssi(const uint8_t *mac, int32_t rssi, uint32_t channel);
 

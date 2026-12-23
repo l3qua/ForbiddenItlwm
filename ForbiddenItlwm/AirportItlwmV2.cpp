@@ -373,6 +373,7 @@ static constexpr int32_t kDefaultMinRssi = -68;          // ~2.5-3 m indoors
 
 static IOLock *sLock = nullptr;
 static IOService *sOwner = nullptr;
+static IOService *sLockOwner = nullptr;   // the instance that made sLock; only it may free it
 static bool sRequested = false;
 static bool sRangingActive = false;
 static uint32_t sEnableValue = 0;
@@ -473,6 +474,7 @@ void init(IOService *owner)
     if (!lock)
         return;
     sLock = lock;
+    sLockOwner = owner;
     sOwner = owner;
     sMinRssi = int32_t(minRssi);
     sLastPeerRssi = 0;
@@ -482,8 +484,11 @@ void init(IOService *owner)
 #endif
 }
 
-void stop()
+void stop(IOService *owner)
 {
+    // IOKit can make and free a second instance while matching; that one must not end this one's session.
+    if (!owner || owner != sLockOwner)
+        return;
     IOLock *lock = sLock;
     IOTimerEventSource *timer = nullptr;
     if (lock) {
@@ -514,13 +519,14 @@ void stop()
     }
 }
 
-void cleanup()
+void cleanup(IOService *owner)
 {
-    stop();
-    if (sLock) {
-        IOLockFree(sLock);
-        sLock = nullptr;
-    }
+    if (!owner || owner != sLockOwner)
+        return;
+    stop(owner);
+    IOLockFree(sLock);
+    sLock = nullptr;
+    sLockOwner = nullptr;
 }
 
 void notePeerRssi(const uint8_t *mac, int32_t rssi, uint32_t channel)
@@ -825,6 +831,9 @@ IOReturn handleEnable(IOService *controller, const void *data)
     } else {
         sAwWindowPosted = false;
         sPendingEmit = 0;
+        // Disabling also ends a session macOS didn't stop, as AppleBCMWLANCore::setRANGING_ENABLE does. Otherwise
+        // every later start is refused as "already active".
+        sRangingActive = false;
     }
     if (sPeerSeen)
         peerSuffix(sPeerMac, suffix);
@@ -3769,7 +3778,7 @@ void AirportItlwm::teardownAWDLInterface()
 
 void AirportItlwm::releaseAll()
 {
-    AutoUnlockRanging::stop();
+    AutoUnlockRanging::stop(this);
     // First, while the command gate the power calls use still exists.
     unregistPM();
     // The watchdog uses the HAL and the gate, both released below.
@@ -4791,7 +4800,7 @@ void AirportItlwm::stop(IOService *provider)
 void AirportItlwm::free()
 {
     XYLog("%s\n", __PRETTY_FUNCTION__);
-    AutoUnlockRanging::cleanup();
+    AutoUnlockRanging::cleanup(this);
     if (fHalService != NULL) {
         fHalService->release();
         fHalService = NULL;
