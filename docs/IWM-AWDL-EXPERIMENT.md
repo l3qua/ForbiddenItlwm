@@ -1,12 +1,19 @@
-# AC 9461 AWDL experiment
+# iwm AWDL experiment
 
-This local port targets PCI `8086:9df0`, subsystem `8086:0264`, using the bundled `iwm-9000-46` firmware (`46.4e1ceb39.0`). The matching Linux firmware family may load a different build. The radio code requires the gated iwm firmware command path and a verified Tahoe or Sequoia kernel and macOS build pair. The experimental flags are off by default.
+The shared listener requires DQA and one of these exact profiles.
+
+| Device | PCI | Subsystem | Bundled firmware | RX path |
+| --- | --- | --- | --- | --- |
+| AC 9461 | `8086:9df0` | `8086:0264` | `iwm-9000-46` (`46.4e1ceb39.0`) | MQ |
+| AC 8260 | `8086:24f3` | `8086:0050` | `iwm-8000C-36` (`36.ca7b901d.0`) | Legacy, family 8000 |
+
+The matching Linux firmware family may load a different build. The radio code requires the gated iwm firmware command path and a verified Tahoe or Sequoia kernel and macOS build pair. The experimental flags are off by default.
 
 | Boot arguments | Radio stage |
 | --- | --- |
 | No iwm flags | Ordinary iwm station path |
 | `-itlawdliwm` | Add a native-address listener to the station's existing PHY binding and hand matching frames up to `awdl0` |
-| `-itlawdliwmforce` | Implies `-itlawdliwm`; bypasses PCI/subsystem, exact firmware-name/version, MQ-RX/DQA and ROC feature allowlists for an unsafe attempt on any iwm-backed device. The iwm software queue, runtime channel/regulatory checks and macOS build verification still apply. |
+| `-itlawdliwmforce` | Implies `-itlawdliwm`; bypasses hardware-family, exact firmware-name/version, RX path/DQA and ROC feature checks for an unsafe attempt on any iwm-backed device. The iwm software queue, runtime channel/regulatory checks and macOS build verification still apply. |
 | `-itlawdliwm -itlawdliwmtx` | Add a listener station and dedicated DQA TX queue for fixed-channel sync and native data |
 | `-itlawdliwm -itlawdliwmroc` | On other AP channels, run a bounded receive experiment on permitted AWDL channels through the firmware's auxiliary station |
 | Above, plus `-itlawdliwmrocplan` | Follow macOS's requested AWDL channel plan using bounded auxiliary-channel visits even when the AP channel could use shared-channel listening; receive-only uses the listen mask, while TX/RX is additionally gated by the firmware TX mask |
@@ -42,6 +49,36 @@ For the bounded ten-minute transmit experiment, add `-itlawdliwmroctx` as well a
 - Transmission uses the existing auxiliary station and DQA queue on one antenna. The default bounded experiment uses 6 Mbps. With `-itlawdliwmrocrate24`, AWDL action and group frames use 6 Mbps and unicast data uses 24 Mbps, matching the same-channel iwm rate policy. `ITLAWDLCoexRocTxRateMbps` reports the most recently submitted rate. The driver allows one descriptor in flight and drains it before handing the queue back to scans or changing association. A flush reply alone cannot free a DMA buffer. The existing recovery path resets the radio when a flush fails to return the descriptor. Off-channel RX accepts data from a peer whose AWDL action reached the native interface during an earlier confirmed visit on that channel.
 - Off-channel unicast data uses four firmware retries with an 8 ms lifetime, checked against the AWDL slot and ROC window before submission. Other ROC frames keep a 2 ms lifetime. `ITLAWDLCoexRocTxLastRawStatus` and `RocTxLastTryCount` expose the firmware response bits and retry count alongside the decoded status.
 - Keep the Apple peer off the laptop's AP if possible, with its Wi-Fi and Bluetooth radios on, to distinguish AWDL from infrastructure transfers. Send one tiny disposable file each way and verify the files arrived. Compare `netstat -n -b -I awdl0` and the I/O Registry before and after each direction. A matching TX completion alone does not prove transfer. `ITLAWDLCoexRocTxDataAcked` counts successful unicast data acknowledgments, `RocTxDone` counts completions without a proven ACK, and `RocTxMissedSlots` counts skipped slots. `RocTxLost` should remain zero. If Wi-Fi drops or a command fault occurs, use the normal EFI to recover and capture these counters before trying the experiment again.
+
+## Shared binary validation
+
+One Tahoe 26.7.4 (25G429) build ran on both profiles above without force.
+The same executable selected legacy RX on AC 8260 and MQ RX on AC 9461.
+Both laptops retained their own Bluetooth setup. Wi-Fi, Bluetooth power,
+peer discovery and first-attempt 1 MiB Finder AirDrop in each direction
+passed on channel 48. Both receipts matched SHA-256, with paired
+`awdl0` traffic and completion records. Neither laptop lost a sampled
+gateway reply during the transfers.
+
+AC 9560 was not tested locally in this qualification. Its previously force-only firmware profile is now eligible under the normal opt-in.
+Unknown profiles remain blocked by default. The existing explicit force
+override bypasses these checks. No iwx hardware was tested.
+
+## AC 8260 hardware results
+
+One laptop on Tahoe 26.7.4 (25G429) used channel 48 at 80 MHz with
+`-itlawdliwm -itlawdliwmtx -itlawdliwmawsync`. The Bluetooth setup used
+BTLEAdvFixup 0.9.13 with `-btleadv -btleadvnodupfilter -btlenoscan`.
+These Bluetooth flags describe the tested controller only. No force flag
+was needed. The tested firmware lacks the wide channel command required by the ROC
+path, so keep this profile on the associated channel.
+
+Native AirDrop completed from AC 8260 to AC 9461 (180 MiB) and back
+(1 MiB), and from AC 8260 to an M2 Mac (1 MiB) and back (16 MiB).
+Receipts matched SHA-256 with completion records and `awdl0` traffic.
+An earlier 180 MiB send stalled after starting. Phone discovery and
+acceptance were intermittent. These results do not establish repeatability
+or support for other subsystems.
 
 ## AC 9461 hardware results
 
@@ -154,3 +191,38 @@ The full `tools/test_awdl.py` run stopped at the Bluetooth advertising-pattern c
 - `Unopcoooo`'s API-46 AC 9560 branch documents transfer tests with exclusive access to the radio. This branch uses the station's existing binding for coexistence. [AC 9560 preview](https://github.com/Unopcoooo/YammyItlwm/blob/fdcb43a01671856adf6d8ea5c93611f867d17bd8/docs/awdl-status.md)
 - The auxiliary visit uses the legacy AUX ROC command layout described in Intel's Linux driver and explored by Unopcoooo. The current channel map is queried with `MCC_SOURCE_GET_CURRENT`, intersected with the channel permissions already known to iwm, and cleared on firmware country updates. [Linux firmware API](https://github.com/torvalds/linux/blob/v6.1/drivers/net/wireless/intel/iwlwifi/fw/api/time-event.h) · [Linux managed station use](https://github.com/torvalds/linux/blob/v6.1/drivers/net/wireless/intel/iwlwifi/mvm/mac80211.c#L3481-L3738) · [YammyItlwm AUX command and event implementation](https://github.com/Unopcoooo/YammyItlwm/blob/fdcb43a01671856adf6d8ea5c93611f867d17bd8/itlwm/awdl/AuxRoc.hpp)
 - ForbiddenItlwm's current `ItlIwx` and native AWDL bridge are the reference for receive layout, the sync builder and data queue handoff. The port keeps the existing source notices and firmware redistribution license. [Upstream base](https://github.com/retropineaple/ForbiddenItlwm/tree/8c3b07bedde53e73c0057788579cb8b87ff60b49)
+
+## Family-based eligibility
+
+The iwm AWDL opt-in uses the hardware family identified by
+iwm_attach(), rather than an additional PCI/subsystem allowlist.
+
+| Hardware | Firmware image | Required release | RX path |
+| --- | --- | --- | --- |
+| AC8260 | iwm-8000C-36 | 36.ca7b901d.0 | Legacy |
+| AC8265 | iwm-8265-36 | 36.ca7b901d.0 | Legacy |
+| AC9260 | iwm-9260-46 | 46.4e1ceb39.0 | MQ |
+| AC9461/9462/9560 | iwm-9000-46 | 46.4e1ceb39.0 | MQ |
+
+DQA support and consistent family/RX capabilities are required.
+Unknown firmware images, releases and older hardware families
+remain ineligible under the normal opt-in.
+
+Use -itlawdliwm and -itlawdliwmtx for shared-channel TX/RX.
+The force override is not required for eligible profiles.
+Regulatory checks and macOS build verification remain active.
+
+AC8260 and AC9461 have prior local hardware validation.
+AC9560 has upstream experimental hardware testing.
+AC8265, AC9260 and AC9462 are experimental eligibility additions,
+not hardware-qualified devices.
+
+The expanded eligibility unit tests passed on ARM64 and x86_64
+with AddressSanitizer and UndefinedBehaviorSanitizer.
+The x86_64 regression suite completed on macOS 26.7.5 (25G450),
+with localKeys and irkList binary-pattern checks skipped in the
+final run. Earlier runs passed localKeys but reproduced the
+pre-existing irkList pattern mismatch.
+
+These results do not establish live firmware compatibility on
+untested hardware or validate standalone/multi-channel operation.
