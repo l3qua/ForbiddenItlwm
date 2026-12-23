@@ -22,6 +22,7 @@
 #include "BTLEAdvKcSymbol.hpp"
 #include "BTLEAdvIrk.hpp"
 #include "BTLEAdvSwIrk.hpp"
+#include "BTLEAdvInquiry.hpp"
 
 // Patches bluetoothd's pages as they're validated, the same way BlueToolFixup does.
 // Lilu's onProcLoad route was tried first and didn't apply to this process.
@@ -158,6 +159,9 @@ static uint64_t nowNanoseconds() {
 static uint32_t asyncSeen {};
 // Interrupt IN pipes of the Intel controller seen being created.
 static uint32_t eventPipes {};
+// A Bluetooth search that is still running when bluetoothd connects (BTLEAdvInquiry.hpp). Under lengthLock.
+static BTLEAdv::InquiryState inquiryState {};
+static uint32_t inquiryHolds {}, inquiryCancels {}, inquiryTimeouts {};
 
 static IOReturn patched_device_request(void *that, IOService *provider, StandardUSB::DeviceRequest &request, void *data,
                                        IOMemoryDescriptor *descriptor, unsigned int &length,
@@ -353,6 +357,39 @@ static bool sendOwnFal(void *that, IOService *provider, const StandardUSB::Devic
     falQueue.dropNewest(op, true);
     IOSimpleLockUnlock(lengthLock);
     return false;
+}
+
+// Before bluetoothd's Create Connection goes out: if a search still runs, it is ended first (BTLEAdvInquiry.hpp).
+// BTLEAdvInquiryHolds counts the connects that waited, BTLEAdvInquiryCancels those that needed an added Inquiry
+// Cancel, and BTLEAdvInquiryTimeouts those that went out without the answer having been seen.
+static void endInquiryBeforeConnect(void *that, IOService *provider, const StandardUSB::DeviceRequest &request,
+                                    uint32_t timeout) {
+    IOSimpleLockLock(lengthLock);
+    const BTLEAdv::ConnectStep step = BTLEAdv::onConnect(inquiryState, nowNanoseconds());
+    IOSimpleLockUnlock(lengthLock);
+    if (step == BTLEAdv::ConnectStep::Send)
+        return;
+    if (step == BTLEAdv::ConnectStep::CancelFirst &&
+        sendExtra(that, provider, request, BTLEAdv::kInquiryCancel, sizeof(BTLEAdv::kInquiryCancel), timeout) !=
+            kIOReturnSuccess) {
+        IOSimpleLockLock(lengthLock);
+        BTLEAdv::onOwnCancelFailed(inquiryState);
+        IOSimpleLockUnlock(lengthLock);
+        noteHook("BTLEAdvExtraFailures", ++extraFailures);
+        return;
+    }
+    bool answered = false;
+    for (uint32_t ms = 0; ms < BTLEAdv::kInquiryWaitMS && !answered; ++ms) {
+        IOSleep(1);
+        IOSimpleLockLock(lengthLock);
+        answered = BTLEAdv::cancelsAnswered(inquiryState);
+        IOSimpleLockUnlock(lengthLock);
+    }
+    noteHook("BTLEAdvInquiryHolds", bumpCounter(inquiryHolds));
+    if (step == BTLEAdv::ConnectStep::CancelFirst)
+        noteHook("BTLEAdvInquiryCancels", bumpCounter(inquiryCancels));
+    if (!answered)
+        noteHook("BTLEAdvInquiryTimeouts", bumpCounter(inquiryTimeouts));
 }
 
 // Per set: requested interval range (ms), primary channel map (bits 37/38/39), TX power (dBm, 127 = no preference),
@@ -793,6 +830,7 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
                 lengthState = BTLEAdv::DataLengthState{};
                 lengthState.expired = expired;
                 lengthState.aborts = aborts;
+                inquiryState = BTLEAdv::InquiryState{};
                 BTLEAdv::clearIrkMarkers(irkQueue);
                 irkMarkerSinceNs = 0;
                 if (patchSwIrk) {
@@ -865,10 +903,27 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
         (void)falQueue.push(forwardOp, false, nowNanoseconds());
         IOSimpleLockUnlock(lengthLock);
     }
+    const bool inquiryCommand = lengthLock && (forwardOp == BTLEAdv::kOpInquiry || forwardOp == BTLEAdv::kOpInquiryCancel);
+    if (inquiryCommand) {
+        IOSimpleLockLock(lengthLock);
+        BTLEAdv::onInquiryCommand(inquiryState, forwardOp, nowNanoseconds());
+        IOSimpleLockUnlock(lengthLock);
+    } else if (lengthLock && forwardOp == BTLEAdv::kOpReset) {
+        IOSimpleLockLock(lengthLock);
+        inquiryState = BTLEAdv::InquiryState{};
+        IOSimpleLockUnlock(lengthLock);
+    } else if (lengthLock && forwardOp == BTLEAdv::kOpCreateConnection) {
+        endInquiryBeforeConnect(that, provider, request, timeout);
+    }
     const IOReturn result = FunctionCast(patched_device_request, orig_device_request)(that, provider, request, data, descriptor, length, completion, timeout);
     if (falTheirs && result != kIOReturnSuccess) {
         IOSimpleLockLock(lengthLock);
         falQueue.dropNewest(forwardOp, false);
+        IOSimpleLockUnlock(lengthLock);
+    }
+    if (inquiryCommand && result != kIOReturnSuccess) {
+        IOSimpleLockLock(lengthLock);
+        BTLEAdv::onInquiryCommandFailed(inquiryState, forwardOp);
         IOSimpleLockUnlock(lengthLock);
     }
     if (advLogOn && hciLength >= 3) {
@@ -991,6 +1046,11 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
         look = BTLEAdv::irkWantsEvents(irkQueue);
         IOSimpleLockUnlock(lengthLock);
     }
+    if (!look && status == kIOReturnSuccess && lengthLock) {
+        IOSimpleLockLock(lengthLock);
+        look = BTLEAdv::inquiryActive(inquiryState);
+        IOSimpleLockUnlock(lengthLock);
+    }
     if (!look) {
         IOSimpleLockLock(lengthLock);
         delayed->inUse = false;
@@ -1008,6 +1068,18 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
         buffer->getLength() >= BTLEAdv::kDataLengthEventLength &&
         buffer->prepare(kIODirectionInOut) == kIOReturnSuccess;
     bool abort = !held;
+    if (held && bytesTransferred >= 3) {
+        // The end of a search and the answers to its cancels (BTLEAdvInquiry.hpp). Inquiry Complete has 3 bytes.
+        uint8_t event[6] = {};
+        size_t size = min(size_t(bytesTransferred), sizeof(event));
+        if (buffer->readBytes(0, event, size) == size && BTLEAdv::inquiryEventKind(event[0])) {
+            IOSimpleLockLock(lengthLock);
+            const bool changed = BTLEAdv::onInquiryEvent(inquiryState, event, &size, nowNanoseconds());
+            IOSimpleLockUnlock(lengthLock);
+            if (changed && buffer->writeBytes(0, event, size) == size && size == 3)
+                bytesTransferred = 3;
+        }
+    }
     if (held) {
         // Events shorter than 6 bytes can't be the one rewritten; they pass through untouched.
         if (bytesTransferred >= 6) {
@@ -1257,6 +1329,9 @@ static IOReturn patched_pipe_io(void *that, IOMemoryDescriptor *dataBuffer, uint
         }
         // Extended scanning: every read that can hold an extended advertising report (channel stamp).
         if (patchScanning && bufferLength >= BTLEAdv::kExtAdvMinEventLength)
+            wrap = true;
+        // Searches: a read submitted before one starts or ends can carry its events, so every read (BTLEAdvInquiry.hpp).
+        if (bufferLength >= BTLEAdv::kDataLengthEventLength)
             wrap = true;
         if (wrap) {
             for (auto &slot : completionPool) {
