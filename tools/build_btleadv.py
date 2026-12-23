@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Build BTLEAdvFixup.kext, the Lilu plugin that lets macOS start Bluetooth LE advertising on Intel controllers.
 
-One build per macOS version, because the bluetoothd patterns are per build:
---target tahoe (macOS 26.7.1, default), --target sequoia (macOS 15.8.3), --target sonoma (macOS 14.8.9) or --target ventura (macOS 13.7.8)."""
+One kext per macOS version, because the bluetoothd patterns differ (BTLEAdvFixup/BTLEAdvPatches.hpp names the builds):
+--target tahoe (macOS 26.7.x, default), --target sequoia (macOS 15.7.x and 15.8.x), --target sonoma (macOS 14.8.x) or --target ventura (macOS 13.7.8)."""
 import argparse,hashlib,os,plistlib,re,subprocess
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
-NAME='BTLEAdvFixup';VERSION='0.9.14';IDENT='com.retropineaple.'+NAME
+NAME='BTLEAdvFixup';VERSION='0.9.15';IDENT='com.retropineaple.'+NAME
 def run(c): subprocess.run([str(x) for x in c],check=True)
 def main():
     p=argparse.ArgumentParser();p.add_argument('--out',type=Path,required=True)

@@ -4,15 +4,16 @@
 # Read-only. It changes nothing, needs no sudo and sends nothing anywhere. It reads the macOS build,
 # the Intel Wi-Fi and Bluetooth hardware IDs, which kexts are loaded and, if ForbiddenItlwm
 # is already running, a few of its status keys. Then it says how likely the driver is
-# to work on this machine, based on the support table in tools/compat/README.md (2026-11-10 study).
+# to work on this machine, based on the support table in tools/compat/README.md.
 #
 # Usage: bash check_compat.sh
 #
 # The verdict is an estimate. The project tests the AX211 (firmware so-a0-gf-a0-68) on macOS 26.7.1
-# (25G241); 26.7.2 (25G332) and 26.7.3 (25G342) were verified offline. On Sequoia, 15.8 (24H23) and 15.8.3
-# (24H241) were verified offline for the separate Sequoia kexts, and from 0.7.0-alpha.2 15.8.1 (24H32),
-# 15.8.2 (24H230, 24H232) and 15.7.3, 15.7.4, 15.7.8 and 15.7.9 too (Apple's Kernel Debug Kits). Users report AirDrop working with the AX201, AX200, AX210 and AX411 class (see
-# docs/TESTED-HARDWARE.md). Everything else is predicted from the firmware's capabilities and the code.
+# (25G241) and Ventura 13.7.8 (22H730). The other macOS builds below were checked offline or from users'
+# reports (include/AWDLBuildGuard.hpp has the list, docs/TESTED-HARDWARE.md says how each was checked).
+# Users report AirDrop working with the AX201, AX200, AX210, AX101, AX411 class and Meteor Lake AX211, and,
+# opt-in from 0.8.0-alpha.2, with the older AC 8260, 9461 and 9560. Everything else is predicted from the
+# firmware's capabilities and the code.
 
 set -u
 export LC_ALL=C
@@ -31,7 +32,8 @@ head1() { printf '\n%s%s%s\n' "$BLD" "$*" "$RST"; }
 TESTED_VERSION="26.7.1"
 TESTED_BUILD="25G241"
 BLOCKERS=0     # Things that stop it working at all, whatever the card.
-CARD_TIER=""   # tested, likely, needs-fixes, port, unsupported, unknown
+CARD_TIER=""   # tested, reported, likely, needs-fixes, experimental, wifi-only, unsupported, unknown
+OLDER_CARD=0   # 1 on 8000 and 9000-series cards on the driver's older part, where AirDrop has its own flags
 
 if [ "$(uname -s)" != "Darwin" ]; then
     echo "This check runs on macOS. On Linux, use collect_hw_linux.sh to collect hardware details instead."
@@ -59,15 +61,19 @@ if [ "$OS_BUILD" = "$TESTED_BUILD" ]; then
     pass "Same build as the tested one ($TESTED_VERSION, $TESTED_BUILD)."
 elif [ "$OS_BUILD" = "25G422" ]; then
     pass "macOS $OS_VER ($OS_BUILD, a 26.7.4 beta): on the list from 0.7.0-alpha.3, from a user's check-my-mac report;"
-    warn "the final 26.7.4 may be another build. 0.7.0-alpha.2 and older keep AirDrop off here."
+    warn "0.7.0-alpha.2 and older keep AirDrop off here. The final 26.7.4 is 25G429."
 elif [ "$OS_BUILD" = "25G424" ]; then
     pass "macOS $OS_VER ($OS_BUILD): on the list from 0.7.0-beta.4, from a user's check-my-mac report;"
     warn "0.7.0-beta.3 and older keep AirDrop off here unless -itlawdlanybuild is set."
 elif [ "$OS_BUILD" = "25G429" ]; then
     pass "macOS $OS_VER ($OS_BUILD): on the list from 0.8.0-alpha.1 (PR #176), verified on hardware;"
     warn "0.7.0-beta.4 and older keep AirDrop off here and lack 25G429's BTLEAdvFixup patterns."
-elif [ "$OS_BUILD" = "25G450" ] || [ "$OS_BUILD" = "25G5511b" ]; then
-    pass "macOS $OS_VER ($OS_BUILD): its Wi-Fi stack was checked offline and is supported from 0.8.0-alpha.2;"
+elif [ "$OS_BUILD" = "25G450" ]; then
+    pass "macOS $OS_VER ($OS_BUILD): its Wi-Fi stack was checked offline and is supported from 0.8.0-alpha.2. A user"
+    pass "reports AirDrop working on it."
+    warn "0.8.0-alpha.1 and older keep AirDrop off here unless -itlawdlanybuild is set."
+elif [ "$OS_BUILD" = "25G5511b" ]; then
+    pass "macOS $OS_VER ($OS_BUILD, a 26.7.5 beta): on the list from 0.8.0-alpha.2, from a user's check-my-mac report;"
     warn "0.8.0-alpha.1 and older keep AirDrop off here unless -itlawdlanybuild is set."
 elif [ "$OS_BUILD" = "25G416" ]; then
     pass "macOS $OS_VER ($OS_BUILD): on the list from 0.7.0-beta.3, from a user's check-my-mac report;"
@@ -93,7 +99,7 @@ elif [ "${OS_MAJOR:-0}" = "15" ]; then
         warn "(15.7.x). See the bluetoothd check below for BTLEAdvFixup. Please report your result."
     elif echo " $SEQ_NEW " | grep -q " $OS_BUILD "; then
         pass "macOS $OS_VER ($OS_BUILD): its Wi-Fi stack was checked offline and is supported from 0.8.0-alpha.2, with its"
-        warn "BTLEAdvFixup. Older BTLEAdvFixup versions lack two patterns here. Please report your result."
+        warn "BTLEAdvFixup (0.9.15). Older BTLEAdvFixup versions lack two patterns here. Please report your result."
     elif [ "${OS_MINOR:-0}" = "8" ]; then
         warn "macOS $OS_VER ($OS_BUILD): expected to work with the Sequoia kexts (same 15.8 kernel family), but this build"
         warn "wasn't checked offline. The driver still checks Apple's Wi-Fi tables at boot. Please report your result."
@@ -131,7 +137,7 @@ elif [ "${OS_MAJOR:-0}" = "26" ]; then
     warn "unless you add -itlawdlanybuild, which risks a kernel panic. Please report this build so it can be checked."
     BLOCKERS=$((BLOCKERS + 1))
 else
-    fail "AirDrop is only built for macOS 26 (Tahoe), 15.8 (Sequoia), 14.8 (Sonoma) and 13.7.8 (Ventura). Tested on $TESTED_VERSION ($TESTED_BUILD)."
+    fail "AirDrop is only built for macOS 26.7 (Tahoe), 15.7 and 15.8 (Sequoia), 14.8 (Sonoma) and 13.7.8 (Ventura). Tested on $TESTED_VERSION ($TESTED_BUILD)."
     BLOCKERS=$((BLOCKERS + 1))
 fi
 
@@ -184,7 +190,10 @@ classify_device() { # family from the PCI device ID alone
         2726) echo "snj";;
         7e40) echo "mtl-ax211";;
         2729) echo "ma";;
-        08b1|08b2|08b3|08b4|095a|095b|3165|3166|24f3|24f4|24f5|24f6|24fb|24fd|2526|9df0|a370|31dc|30dc|271c|271b|42a4) echo "iwm";;
+        # The driver's older part (itlwm/hal_iwm/mac80211.cpp, iwm_attach), by hardware family.
+        08b1|08b2|08b3|08b4|095a|095b|3165|3166|24fb) echo "iwm7000";;
+        24f3|24f4|24fd) echo "iwm8000";;
+        2526|9df0|a370|31dc|30dc|271c|271b|42a4|00a0|00a4|02a0|40a4|0060|0064|0260|0264) echo "iwm9000";;
         42*|00[0-9a-f][0-9a-f]|08[89a][0-9a-f]|0082|0083|0084|0085|0087|0089|008a|008b|0090|0091|0892|0893|0894|0895|0896|0897|08ae|08af|088e|088f|0890|0891|0887|0888) echo "iwn";;
         272b|a840) echo "wifi7";;
         *) echo "unknown";;
@@ -193,13 +202,13 @@ classify_device() { # family from the PCI device ID alone
 describe_firmware() { # the firmware the Wi-Fi driver loaded says which radio is on the card
     case "$1" in
         iwlwifi-so-a0-gf-a0-*)  CARD_TIER=tested;      TEXT="AX211. The tested card.";;
-        iwlwifi-ty-a0-gf-a0-*)  CARD_TIER=reported;    TEXT="AX210. Users report AirDrop working (Tahoe 26.7.2 and 26.7.3, Sequoia 15.8.1).";;
+        iwlwifi-ty-a0-gf-a0-*)  CARD_TIER=reported;    TEXT="AX210. Users report AirDrop working (Tahoe 26.7.1 to 26.7.3 and 26.7.5, Sequoia 15.8.1 and 15.8.3).";;
         iwlwifi-so-a0-gf4-a0-*) CARD_TIER=reported;    TEXT="AX411 class (AX1690i). Users report AirDrop working on Tahoe 26.7.2. Its firmware can run two radios at once (CDB), which the driver doesn't use.";;
-        iwlwifi-so-a0-hr-b0-*)  CARD_TIER=likely;      TEXT="Wi-Fi 6 HR radio (AX201/AX203 class) on an Alder Lake or newer platform. Same family as AX211. Users report an AX201 working on Tahoe 26.7.1.";;
+        iwlwifi-so-a0-hr-b0-*)  CARD_TIER=reported;    TEXT="Wi-Fi 6 HR radio (AX201 or AX203, or the one-antenna AX101) on an Alder Lake or newer platform. Same family as AX211. Users report an AX201 and an AX101 working on Tahoe 26.7.3; the AX101 needs 0.7.0-alpha.4 or later.";;
         iwlwifi-so-a0-jf-b0-*)  CARD_TIER=likely;      TEXT="Wi-Fi 5 JF radio (9560/9462/9461 class) on an Alder Lake or newer platform. Same family; untested. 9461/9462 have one antenna.";;
-        iwlwifi-cc-a0-*)        CARD_TIER=reported;    TEXT="AX200. Older family (22000). Users report AirDrop working on Sequoia 15.6.";;
-        iwlwifi-Qu*-hr-*)       CARD_TIER=reported;    TEXT="Wi-Fi 6 HR radio (AX201, or the one-antenna AX101) on Ice, Comet or Tiger Lake. Users report the AX201 working on Tahoe 26.7.1 and 26.7.3 and on Sequoia 15.8.1 to 15.8.3. The AX101 is untested.";;
-        iwlwifi-Qu*-jf-*)       CARD_TIER=needs-fixes; TEXT="Wi-Fi 5 JF radio (9560, or one-antenna 9461/9462) on Ice or Comet Lake. Older family (22000), untested.";;
+        iwlwifi-cc-a0-*)        CARD_TIER=reported;    TEXT="AX200. Older family (22000). Users report AirDrop working on Tahoe 26.7.3, Sequoia 15.6 and Sonoma 14.8.9.";;
+        iwlwifi-Qu*-hr-*)       CARD_TIER=reported;    TEXT="Wi-Fi 6 HR radio (AX201, or the one-antenna AX101) on Ice, Comet or Tiger Lake. Users report the AX201 working on Tahoe 26.7.1 and 26.7.3 and on Sequoia 15.8.1 to 15.8.4. The AX101 is untested on these boards.";;
+        iwlwifi-Qu*-jf-*)       CARD_TIER=needs-fixes; TEXT="Wi-Fi 5 JF radio (9560, or one-antenna 9461/9462) on Ice or Comet Lake. Older family (22000). No AirDrop transfer reported yet: on one 9461 the firmware kept restarting before 0.7.0-alpha.4 (#87).";;
         iwlwifi-ma-b0-gf-a0-*)  CARD_TIER=reported;    TEXT="Meteor Lake AX211 CNVi (8086:7E40, MLD firmware 83). Users report Wi-Fi and AirDrop working from 0.8.0-alpha.1 (PRs #179/#180).";;
         iwlwifi-SoSnj-*|iwlwifi-ma-*|iwlwifi-QuQnj-*)
                                 CARD_TIER=unsupported; TEXT="Needs firmware ($1) that this driver doesn't bundle, so even normal Wi-Fi won't start.";;
@@ -223,18 +232,35 @@ else
         esac
     else
         case "$FAMILY" in
-            ax200)  CARD_TIER=reported; pass "AX200 (by device ID). Users report AirDrop working on Sequoia 15.6.";;
+            ax200)  CARD_TIER=reported; pass "AX200 (by device ID). Users report AirDrop working on Tahoe 26.7.3, Sequoia 15.6 and Sonoma 14.8.9.";;
             qu)     CARD_TIER=likely; warn "Ice/Comet/Tiger Lake CNVi card (AX201, AX101 or 9560/9461/9462 class). Users report the AX201 working; the others are untested."
                     info "Load ForbiddenItlwm (or AirportItlwm) and run this again to tell which radio it is.";;
             qnj)    CARD_TIER=unsupported; fail "Discrete 22000 card whose firmware (QuQnj) isn't bundled.";;
-            ax210-family-discrete) CARD_TIER=reported; pass "AX210 (by device ID). Users report AirDrop working (Tahoe 26.7.2 and 26.7.3, Sequoia 15.8.1).";;
-            so-cnvi) CARD_TIER=likely; warn "Alder Lake or newer CNVi slot. It could hold an AX211 (tested), AX201/AX203 or 9560-class radio."
+            ax210-family-discrete) CARD_TIER=reported; pass "AX210 (by device ID). Users report AirDrop working (Tahoe 26.7.1 to 26.7.3 and 26.7.5, Sequoia 15.8.1 and 15.8.3).";;
+            so-cnvi) CARD_TIER=likely; warn "Alder Lake or newer CNVi slot. It could hold an AX211 (tested), an AX201 or AX101 (reported working), or an AX203 or 9560-class radio."
                      info "Load ForbiddenItlwm (or AirportItlwm) and run this again to tell which radio it is.";;
             snj)    CARD_TIER=unsupported; fail "Device 0x2726 needs SoSnj firmware, which isn't bundled.";;
             mtl-ax211) CARD_TIER=reported; pass "Meteor Lake AX211 CNVi (0x$WIFI_DEV). Users report Wi-Fi and AirDrop working from 0.8.0-alpha.1 (PRs #179/#180).";;
             ma)     CARD_TIER=unsupported; fail "Meteor Lake class CNVi (0x$WIFI_DEV) needs 'ma' firmware, which isn't bundled. Normal Wi-Fi won't start either.";;
-            iwm)    CARD_TIER=port; fail "Older card (7000/8000/9000 series on the iwm driver part). It has no AirDrop code, and its firmware has no"
-                    fail "rate control of its own. Supporting it is a large port, not a fix.";;
+            iwm8000|iwm9000)
+                    case "$(lower "$WIFI_DEV")" in
+                        24fd) OLDER_NAME="AC 8265"; OLDER_SEEN="Nobody has reported a result with this card yet.";;
+                        2526) OLDER_NAME="AC 9260"; OLDER_SEEN="Nobody has reported a result with this card yet.";;
+                        24f3|24f4) OLDER_NAME="AC 8260"; OLDER_SEEN="A user reports it working, though iPhones find the Mac only sometimes.";;
+                        *) OLDER_NAME="AC 9560, 9461 or 9462"; OLDER_SEEN="Users report the 9560 and the 9461 working, slower than newer cards; the 9462 is untested.";;
+                    esac
+                    if [ "${OS_MAJOR:-0}" = "26" ] || [ "${OS_MAJOR:-0}" = "15" ]; then
+                        CARD_TIER=experimental; OLDER_CARD=1
+                        warn "$OLDER_NAME, on the driver's older part. Normal Wi-Fi works. AirDrop is experimental and off by default"
+                        warn "(from 0.8.0-alpha.2, #37). $OLDER_SEEN"
+                        warn "To try it, add these next to -btleadv: -itlawdliwm -itlawdliwmtx -itlawdliwmawsync (see docs/BOOT-FLAGS.md)."
+                    else
+                        CARD_TIER=wifi-only
+                        fail "$OLDER_NAME, on the driver's older part. Its experimental AirDrop (#37) is only in the Tahoe and Sequoia"
+                        fail "builds, so on this macOS you get normal Wi-Fi only."
+                    fi;;
+            iwm7000) CARD_TIER=wifi-only; fail "Older card (7000 series: 7260, 7265, 3160, 3165 or 3168). Normal Wi-Fi works, but the driver has no"
+                    fail "AirDrop code for it yet (#37).";;
             iwn)    CARD_TIER=unsupported; fail "Pre-2013 card (no 80 MHz, no multi-role firmware). Not practical to support.";;
             wifi7)  CARD_TIER=unsupported; fail "Wi-Fi 7 card (BE200/BE201/BE202 class). itlwm doesn't support these at all yet.";;
             *)      CARD_TIER=unknown; fail "Device 0x$WIFI_DEV isn't in the driver's table. Please run collect_hw_macos.sh and share the report.";;
@@ -301,7 +327,7 @@ else
             0025) pass "Intel Bluetooth 8087:$p (9260 class, Bluetooth 5)."; BT_OK=1;;
             0aaa) pass "Intel Bluetooth 8087:$p (9560/9462/9461 class, Bluetooth 5)."; BT_OK=1;;
             0a2b|0a2a|07dc|07da|0aa7)
-                  warn "Intel Bluetooth 8087:$p is Bluetooth 4.x. The LE advertising fix (BTLEAdvFixup) relies on Bluetooth 5 extended advertising."; BT_OK=1;;
+                  warn "Intel Bluetooth 8087:$p is Bluetooth 4.x. The LE advertising fix (BTLEAdvFixup) relies on Bluetooth 5 extended advertising. A user runs AirDrop on an AC 8260 with -btleadv -btleadvnodupfilter -btlenoscan."; BT_OK=1;;
             0035|0036|0037)
                   warn "Intel Bluetooth 8087:$p (Wi-Fi 7 generation). Not known to work with IntelBluetoothFirmware."; BT_OK=1;;
             *)    info "Intel USB device 8087:$p (not a known Bluetooth controller ID)." ;;
@@ -515,7 +541,33 @@ esac
 
 # ---------------------------------------------------------------- AirDrop runtime
 head1 "6. AirDrop listener (only while the AirDrop build runs)"
-if [ -n "$MARKER" ]; then
+if [ -n "$MARKER" ] && [ "$CARD_TIER" = wifi-only ]; then
+    info "Skipped: this card gets no AirDrop here (section 2)."
+elif [ -n "$MARKER" ]; then
+  ARGS=$(sysctl -n kern.bootargs 2>/dev/null)
+  if [ "$OLDER_CARD" = 1 ]; then
+    # The older cards have a listener of their own: on the router's channel, without the scheduler, and only with
+    # their own flags. The checks for the newer cards' listener below don't apply to them.
+    older_get() { ioreg -l -w0 2>/dev/null | sed -n "s/.*\"ITLAWDLCoex$1\" = \"*\([^\",}]*\).*/\1/p" | head -1; }
+    case " $ARGS " in
+        *" -itlawdliwm "*|*" -itlawdliwmforce "*)
+            STAGE=$(older_get Stage); CH=$(older_get Channel)
+            case "$STAGE" in
+                shared-phy-tx-rx) pass "The older cards' listener runs on your router's channel (${CH:-?}), sending and receiving."
+                    case "$CH" in 149|44) ;; *) info "Apple devices use 149 or 44 for AirDrop. If they don't find this Mac, try your router on one of those.";; esac;;
+                standalone-tx-rx) pass "The older cards' listener runs without a joined network, on channel ${CH:-?}.";;
+                shared-phy-rx|standalone-rx) warn "The older cards' listener only receives (channel ${CH:-?}). Add -itlawdliwmtx, or nothing can be sent.";;
+                firmware-fault-disabled|command-fault-disabled)
+                    fail "The card had a fault, so AirDrop is off until you restart ($STAGE). Please report it, with your boot flags.";;
+                unsupported-*) fail "The driver doesn't know this card or its firmware ($STAGE). Please report it.";;
+                unverified-build) fail "AirDrop stays off on this macOS build ($STAGE).";;
+                "") warn "No status from the older cards' listener. They need 0.8.0-alpha.2 or later.";;
+                *) warn "The older cards' listener isn't running yet ($STAGE). Join a Wi-Fi network, wait a minute and run this again.";;
+            esac;;
+        *) info "AirDrop is off on this card until you add -itlawdliwm -itlawdliwmtx -itlawdliwmawsync to boot-args.";;
+    esac
+    case " $ARGS " in *" -itlawdliwmba "*) warn "-itlawdliwmba is set. On an AC 9560 it can stop Wi-Fi until a reboot; leave it out unless you are testing it.";; esac
+  else
     REG=$(ioreg -l -w0 2>/dev/null | grep -oE '"ITLAWDLCoex(Channel|OwnWidth|CountryLearned|CountryNotices|CountryAnswers|CountryFailures|RefusedReason|MultiState|Added|Gate|AssumeZero|Peer5GHz)" = [^,}]*' | sort -u)
     get() { printf '%s\n' "$REG" | sed -n "s/^\"ITLAWDLCoex$1\" = //p" | head -1 | tr -d '"'; }
     CH=$(get Channel); W=$(get OwnWidth); CL=$(get CountryLearned); ADDED=$(get Added); P5=$(get Peer5GHz)
@@ -558,7 +610,7 @@ if [ -n "$MARKER" ]; then
             warn "The firmware refused the listener's channel last time it was checked:${WHY%,}."
         fi
     fi
-    ARGS=$(sysctl -n kern.bootargs 2>/dev/null)
+  fi
     # The tested set from docs/BOOT-FLAGS.md; keep the two in step. Flags without a value must match
     # whole words; the two with a value (itlawdlintcoal=, itlawdltxqueue=) match by name.
     MISSING=""
@@ -570,14 +622,22 @@ if [ -n "$MARKER" ]; then
     for f in itlawdlintcoal itlawdltxqueue; do
         case " $ARGS" in *" $f="*) ;; *) MISSING="$MISSING $f=";; esac
     done
-    # The experimental flags from docs/BOOT-FLAGS.md: off unless set, named so reports show them.
+    if [ "$OLDER_CARD" = 1 ]; then
+        for f in -itlawdliwm -itlawdliwmtx -itlawdliwmawsync; do
+            case " $ARGS " in *" $f "*) ;; *) OLDER_MISSING="${OLDER_MISSING:-} $f";; esac
+        done
+    fi
+    # The opt-in flags from docs/BOOT-FLAGS.md: off unless set, named so reports show them.
     EXPERIMENTAL=""
     SIMULATION=""
     for t in $ARGS; do
-        case "$t" in itlsched*|-itlsched*|-btleadvnodupfilter|-itlawdlmultipeer|-itlawdlpeerhandoff|-itlawdlstatest|-itlawdlamsdurx|-itlawdlfakeranging) EXPERIMENTAL="$EXPERIMENTAL $t";; esac
+        case "$t" in itlsched*|-itlsched*|-btleadvnodupfilter|-btleadvlocalkeys|-btleadvirklist|-btleadvswirk|-btlenoscan|-btleadvnoapfs|\
+            -itlawdlpeerhandoff|-itlawdlstatest|-itlawdlamsdurx|-itlawdlamsdutx|-itlawdlrtgate|-itlawdlrtnoch6|-itlawdlsta44|-itlawdlunassoc|\
+            -itlawdlfakeranging|itlrange_*|-itlawdliwm*|-itlwtxop*|-itlawdlno*|-itlawdlplainshort|-itlawdlap*|-itlwmamsdutx|-itlwmnowpa3|itlwm_he=*)
+            EXPERIMENTAL="$EXPERIMENTAL $t";; esac
         case "$t" in itlsim*|-itlsim*) SIMULATION="$SIMULATION $t";; esac
     done
-    [ -n "$EXPERIMENTAL" ] && info "Experimental boot flags set:$EXPERIMENTAL. Mention them when you report a result."
+    [ -n "$EXPERIMENTAL" ] && info "Optional and experimental boot flags set:$EXPERIMENTAL. Mention them when you report a result."
     # From 0.7.0-beta.1 the AirDrop scheduler is on by default (itlawdlsched=0 or -itlawdlnosched turn it off).
     SCHED=$(ioreg -l -w0 -d 1 2>/dev/null | sed -n 's/.*"ITLAWDLSchedStatus" = "\([^"]*\)".*/\1/p' | head -1)
     case "$SCHED" in
@@ -602,6 +662,7 @@ if [ -n "$MARKER" ]; then
         warn "Use the whole tested set from docs/BOOT-FLAGS.md: a partial set can pass every other check here and still not work."
         FLAGS_MISSING=1
     fi
+    [ -n "${OLDER_MISSING:-}" ] && warn "Missing on this older card, where AirDrop is opt-in:$OLDER_MISSING"
     # Without the announcement (-itlawdlmitx) the sync frames carry no name or services, so other devices
     # hear this Mac but never learn it offers AirDrop: nothing is listed and no AirDrop data arrives.
     MI_STATE=$(ioreg -l -w0 2>/dev/null | sed -n 's/.*"ItlwmAWDLMiState" = "\([^"]*\)".*/\1/p' | head -1)
@@ -668,12 +729,16 @@ head1 "Verdict"
 case "$CARD_TIER" in
     tested)      CARD_TEXT="Your card is the tested one (AX211).";;
     reported)    CARD_TEXT="Users report AirDrop working with your card. Results vary between machines; please report yours.";;
-    likely)      CARD_TEXT="Your card is a close relative of the tested AX211 and should work as is, but nobody has reported it yet.";;
-    needs-fixes) CARD_TEXT="Your card is in the older Wi-Fi 6 family. It will probably need small driver fixes; your test results would help.";;
-    port)        CARD_TEXT="Your card would need a large port of the driver. Not supported.";;
+    likely)      CARD_TEXT="Your card is a close relative of cards that work and should work as is. Please report your result.";;
+    needs-fixes) CARD_TEXT="Your card runs on the newer driver part, but nobody has reported a working AirDrop with it yet. Your test results would help.";;
+    experimental) CARD_TEXT="AirDrop on your card is experimental and off by default (from 0.8.0-alpha.2). It needs the older cards' boot flags; please report your result.";;
+    wifi-only)   CARD_TEXT="Your card gets normal Wi-Fi with this driver, but no AirDrop here (see section 2).";;
     unsupported) CARD_TEXT="Your card isn't supported.";;
     *)           CARD_TEXT="Your card couldn't be identified.";;
 esac
+if [ "$CARD_TIER" = experimental ] && [ -n "$MARKER" ] && [ -z "${OLDER_MISSING:-}" ]; then
+    CARD_TEXT="AirDrop on your card is experimental, and its boot flags are set. Please report your result."
+fi
 echo "  $CARD_TEXT"
 case "${CH149_STATE:-}" in
     no-country) echo "  ${YEL}No country yet, so AirDrop will be on channel 6 (very slow) until the firmware learns one.${RST}";;
@@ -690,7 +755,7 @@ if [ "$BLOCKERS" -gt 0 ]; then
     echo "  ${RED}$BLOCKERS blocker(s) above stop it working on this Mac regardless of the card.${RST}"
 fi
 case "$CARD_TIER" in
-    tested|reported|likely|needs-fixes)
+    tested|reported|likely|needs-fixes|experimental)
         if [ "$BLOCKERS" -eq 0 ]; then echo "  ${GRN}Worth testing.${RST} Use a separate USB with a backed-up EFI."; fi;;
 esac
 echo

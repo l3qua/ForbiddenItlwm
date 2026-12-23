@@ -1,5 +1,7 @@
 # iwm AWDL experiment
 
+This page is for developers and testers: how AirDrop on the older cards works, and the test logs behind it. To try it, start with the [flags in BOOT-FLAGS](BOOT-FLAGS.md#iwm-intel-8000-and-9000-series-awdl-test-flags). It ships from 0.8.0-alpha.2, off by default, in the Tahoe and Sequoia builds. The dated sections are a record of single test builds and aren't updated.
+
 The shared listener requires DQA and one of the hardware families and firmware images under [Family-based eligibility](#family-based-eligibility). It doesn't check PCI or subsystem IDs. These are the two cards the results below come from:
 
 | Device | PCI | Subsystem | Bundled firmware | RX path |
@@ -22,7 +24,7 @@ The matching Linux firmware family may load a different build. The radio code re
 | Above, plus `-itlawdliwmrocrate24` | Select 24 Mbps for unicast data; without it, the off-channel path stays at 6 Mbps |
 | `-itlawdliwm -itlawdliwmrxdata` | Separately enable the promiscuous listener filter for AWDL unicast receive; risky AC 9461 firmware experiment, off by default |
 
-The experiment waits five seconds after the association and native AWDL address are ready. The shared listener can use any currently associated channel when the firmware marks it valid, the channel is present in the host map, and neither radar nor an explicit no-adhoc restriction applies. For that existing association only, the NVM active-scan bit and the host passive-scan flag do not block the listener; other channels still require active permission. Plan mode keeps that home-channel listener bound while the auxiliary station follows eligible off-home entries from macOS's stable 16-slot plan. It filters entries through current firmware and host permissions, preserves passive entries for receive only, and gates TX separately by slot. If the plan is not ready, the driver keeps Wi-Fi and the home listener active but starts no auxiliary visit and does not fall back to a guessed channel. This tests whether AWDL can coexist with Wi-Fi staying associated on its AP channel without changing the router. The shared stages use the current station PHY. Their TX stage uses one antenna with software-selected legacy OFDM rates, 6 Mbps for action and group traffic and 24 Mbps for unicast data. Sync and master indications advertise a 20 MHz schedule and one stream. Peer Block Ack and aggregation are unavailable on iwm.
+The experiment waits five seconds after the association and native AWDL address are ready. The shared listener can use any currently associated channel when the firmware marks it valid, the channel is present in the host map, and neither radar nor an explicit no-adhoc restriction applies. For that existing association only, the NVM active-scan bit and the host passive-scan flag do not block the listener; other channels still require active permission. Plan mode keeps that home-channel listener bound while the auxiliary station follows eligible off-home entries from macOS's stable 16-slot plan. It filters entries through current firmware and host permissions, preserves passive entries for receive only, and gates TX separately by slot. If the plan is not ready, the driver keeps Wi-Fi and the home listener active but starts no auxiliary visit and does not fall back to a guessed channel. This tests whether AWDL can coexist with Wi-Fi staying associated on its AP channel without changing the router. The shared stages use the current station PHY. By default their TX stage uses one antenna with software-selected legacy OFDM rates, 6 Mbps for action and group traffic and 24 Mbps for unicast data. `-itlawdliwmrate54`, `-itlawdliwmht` and `-itlawdliwm2x2` raise the unicast rate, the last one with both antennas. Sync and master indications advertise a 20 MHz schedule and one stream. Sending with Block Ack and aggregation is only available with `-itlawdliwmba`, which can end in a firmware fault.
 
 With explicit `-itlawdliwmrxdata` (or the legacy generic `-itlawdldatarx`), the listener MAC context uses the firmware's promiscuous data filter so it can receive AWDL unicast as well as multicast IPv6. The RX descriptor reports `mac_context` as a bitmask, not a context ID; the listener's ID 1 is therefore tested as bit 1. On the multi-queue RX path, frames tagged only for that listener context but carrying a non-AWDL BSSID are consumed before they can enter the normal station receive path. If the station bit is also set, the frame remains available to the normal Wi-Fi path. `ITLAWDLCoexRxListenerContext` and `ITLAWDLCoexRxListenerNonAwdlData` expose those counts; `ITLAWDLCoexDataRx` counts validated AWDL data frames. This filter is now a separate opt-in because hardware testing recorded a firmware software error while it was enabled; the evidence does not establish that the filter caused the error.
 
@@ -225,7 +227,8 @@ with AddressSanitizer and UndefinedBehaviorSanitizer.
 The x86_64 regression suite completed on macOS 26.7.5 (25G450),
 with localKeys and irkList binary-pattern checks skipped in the
 final run. Earlier runs passed localKeys but reproduced the
-pre-existing irkList pattern mismatch.
+irkList pattern mismatch that existed then; 0.8.0-alpha.2 has
+patterns for that build.
 
 These results do not establish live firmware compatibility on
 untested hardware or validate standalone/multi-channel operation.

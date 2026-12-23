@@ -33,7 +33,7 @@ bluetoothd. It doesn't contain your user name, Mac name, serial number, network 
   - the layout of the master indication and unicast MI requests;
   - the election RSSI threshold request;
   - the size of the AirDrop protocol table that the driver checks when it starts.
-- **bluetoothd:** whether each of the six AirDrop/advertising sites BTLEAdvFixup patches (`advertising`, `scanning`, `randomAddress`, `extendedConnection`, `dupFilter`, `advertisingSets`) matches one of its patterns (Instant Hotspot's `localKeys`/`irk*` sites aren't checked). A site that doesn't match is
+- **bluetoothd:** whether each of the six AirDrop/advertising sites BTLEAdvFixup patches (`advertising`, `scanning`, `randomAddress`, `extendedConnection`, `dupFilter`, `advertisingSets`) matches one of its patterns (from 0.8.0-alpha.2 it also reports Instant Hotspot's `localKeys` and `irk…` sites, separately, since AirDrop doesn't need them). A site that doesn't match is
   listed with the candidates found by code shape. That's often enough to add your build, but some sites (such as
   extendedConnection) match many places, and may still need a closer look.
 - **IO80211 tables and imports:** the size and a short hash of the names of six IO80211 class tables, and whether every
