@@ -23,6 +23,8 @@ enum : uint32_t {
 
 constexpr unsigned IEEE80211_ADDR_LEN = 6;
 constexpr uint32_t IWM_FW_CMD_ID_AND_COLOR(unsigned id, unsigned color) { return id | color << 8; }
+constexpr uint32_t IWM_FW_CTXT_INVALID = 0xffffffff;
+enum : unsigned { IEEE80211_S_INIT = 0, IEEE80211_S_SCAN = 1 };
 #define IEEE80211_ADDR_COPY(destination, source) memcpy(destination, source, IEEE80211_ADDR_LEN)
 #define IEEE80211_IS_MULTICAST(address) ((address)[0] & 1)
 static const uint8_t etheranyaddr[IEEE80211_ADDR_LEN] {};
@@ -37,8 +39,10 @@ struct Gate {
     }
     void commandWakeup(void *) {}
 };
+struct ieee80211_channel { uint16_t ic_freq = 0; uint32_t ic_flags = 0; };
+struct iwm_phy_ctxt { uint16_t id = 0; uint16_t color = 0; uint32_t ref = 0; ieee80211_channel *channel = nullptr; };
 struct Phy { unsigned id = 0, color = 3; };
-struct iwm_node { Phy *in_phyctxt = nullptr; unsigned in_id = 0, in_color = 1; };
+struct iwm_node { Phy *in_phyctxt = nullptr; unsigned in_id = 0, in_color = 1; ieee80211_channel *ni_chan = nullptr; };
 struct task {};
 struct taskq { unsigned count = 0; };
 static taskq systemQueue;
@@ -55,12 +59,15 @@ struct iwm_softc {
     struct {
         iwm_node *ic_bss = nullptr;
         uint8_t ic_myaddr[IEEE80211_ADDR_LEN] {0x02, 0, 0, 0, 0, 9};
+        ieee80211_channel ic_channels[200] {};
+        unsigned ic_state = 0;
     } sc_ic;
     struct {
         unsigned peers = 0;
     } sc_awdl_rx;
     unsigned sc_awdl_channel = 0, sc_flags = 0;
     uint8_t sc_awdl_addr[IEEE80211_ADDR_LEN] {};
+    iwm_phy_ctxt sc_phyctxt[1] {};
     taskq *sc_nswq = nullptr;
     task init_task;
 };
@@ -194,6 +201,18 @@ public:
     unsigned awdlEpoch = 0, awdlAdds = 0, awdlRemoves = 0, awdlFaults = 0;
     uint32_t awdlPhy = 0, awdlStationMac = 0;
     unsigned awdlCandidateChannel = 0;
+    bool awdlStandaloneEnabled = false, awdlStandaloneBound = false, awdlStandalonePhyDirty = false;
+    unsigned awdlStandaloneChannel = 0;
+    int awdlStandalonePhyResult = 0;
+    unsigned awdlStaleScanClears = 0;
+    uint64_t awdlScanBlockedSince = 0;
+    uint64_t awdlLastScanEndUS = 0;
+    uint64_t awdlScanHeldUS = 0;
+    bool awdlScanTriggerPending = false;
+    uint64_t awdlScanTriggerAtUS = 0;
+    bool awdlRealScanRequested = false;
+    uint64_t awdlBigTxUS = 0, awdlBigRxUS = 0;
+    uint64_t awdlAwSyncHeardUS = 0;
     uint8_t awdlCandidateAddr[IEEE80211_ADDR_LEN] {};
     uint64_t awdlReadyAt = 0, awdlPublishAt = 0;
     int awdlMacResult = 0, awdlBindResult = 0, awdlTxResult = 0, awdlLastError = 0;
@@ -205,6 +224,13 @@ static bool itlAWDLIwmAddress(ItlIwm *owner, uint8_t *address)
 {
     IEEE80211_ADDR_COPY(address, owner->nativeAddress);
     return owner->addressKnown;
+}
+
+static int iwm_phy_ctxt_update(iwm_softc *, iwm_phy_ctxt *ctxt,
+                               ieee80211_channel *chan, uint8_t, uint8_t, uint32_t)
+{
+    ctxt->channel = chan;
+    return 0;
 }
 
 // DRIVER_IMPLEMENTATIONS

@@ -1653,6 +1653,19 @@ iwm_rx_bmiss(struct iwm_softc *sc, struct iwm_rx_packet *pkt,
     if ((ic->ic_opmode != IEEE80211_M_STA) ||
         (ic->ic_state != IEEE80211_S_RUN))
         return;
+    /*
+     * A firmware scan - in particular the background scan WCL asks for while
+     * associated (every macOS scan request) - keeps the radio off the serving
+     * channel for seconds, so missed beacons are expected and say nothing
+     * about the AP. The liveness probe below arms net80211's ic_mgt_timer, and
+     * if no probe response arrives within IEEE80211_TRANS_WAIT the watchdog
+     * forces RUN -> SCAN: the driver deauthenticates, the link goes down and
+     * airportd tears the association apart. That was the "Wi-Fi disconnects
+     * whenever Clash Verge is toggled" report (the toggle makes WiFiAgent ask
+     * for a live scan).
+     */
+    if (sc->sc_flags & (IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN))
+        return;
     
     //        bus_dmamap_sync(sc->sc_dmat, data->map, sizeof(*pkt),
     //            sizeof(*mbn), BUS_DMASYNC_POSTREAD);
@@ -2198,8 +2211,12 @@ iwm_awdl_tx_setup(struct iwm_softc *sc, uint32_t macIdAndColor)
         return epoch == awdlEpoch && generation == sc->sc_generation && !awdlBlocked && !dmaDetaching;
     };
     auto &ring = sc->txq[kIwmAwdlTxQueue];
+    // -itlawdlunassoc: in standalone mode there is no station link (state is not
+    // RUN); the listener MAC is the only MAC on the PHY and TX is independent
+    // of the BSS station, so the RUN check only applies to the associated path.
     if (!live() || !isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_DQA_SUPPORT) ||
-        sc->sc_ic.ic_opmode != IEEE80211_M_STA || sc->sc_ic.ic_state != IEEE80211_S_RUN ||
+        sc->sc_ic.ic_opmode != IEEE80211_M_STA ||
+        (sc->sc_ic.ic_state != IEEE80211_S_RUN && !awdlStandaloneBound) ||
         !ring.desc || !ring.cmd || ring.queued || awdlTx.generation == generation)
         return EBUSY;
 
@@ -2415,7 +2432,12 @@ iwm_awdl_tx_submit(struct iwm_softc *sc, mbuf_t packet, const uint8_t *address)
 {
     auto *bss = sc->sc_ic.ic_bss;
     auto &ring = sc->txq[kIwmAwdlTxQueue];
-    if (dmaDetaching || !bss || !bss->ni_chan || bss->ni_chan == IEEE80211_CHAN_ANYC ||
+    // Standalone (-itlawdlunassoc) runs without an association, where the default
+    // node's ni_chan is IEEE80211_CHAN_ANYC; the channel comes from
+    // sc_awdl_channel in that case.
+    const bool standalone = awdlStandaloneBound;
+    if (dmaDetaching || !bss ||
+        (!standalone && (!bss->ni_chan || bss->ni_chan == IEEE80211_CHAN_ANYC)) ||
         ring.queued >= kIwmAwdlTxWindow || mbuf_next(packet) || mbuf_len(packet) > MCLBYTES ||
         mbuf_pkthdr_len(packet) != mbuf_len(packet)) {
         mbuf_freem(packet);
@@ -2423,6 +2445,10 @@ iwm_awdl_tx_submit(struct iwm_softc *sc, mbuf_t packet, const uint8_t *address)
     }
     auto *frameBytes = static_cast<uint8_t *>(mbuf_data(packet));
     const auto kind = ItlAWDL::classifyIwmTx(frameBytes, mbuf_len(packet), address);
+    // Large AWDL data frames mean an AirDrop transfer is actually running;
+    // periodic background sync/keepalive frames must not defer Wi-Fi scans.
+    if (kind == ItlAWDL::IwmTxFrame::UnicastData && mbuf_len(packet) >= 500)
+        awdlBigTxUS = iwmAwdlTxUptimeUS();
     if (awdlBaEnabled && awdlBaAccepted && kind == ItlAWDL::IwmTxFrame::UnicastData &&
         !mbuf_next(packet) && mbuf_len(packet) + 2 <= MCLBYTES) {
         // A-MPDU requires QoS data. The two QoS bytes go right after the three
@@ -2445,7 +2471,10 @@ iwm_awdl_tx_submit(struct iwm_softc *sc, mbuf_t packet, const uint8_t *address)
         frameBytes[22] = (uint8_t)(seq & 0xff);
         frameBytes[23] = (uint8_t)(seq >> 8);
     }
-    const uint8_t preferred = IEEE80211_IS_CHAN_2GHZ(bss->ni_chan) && !iwm_coex_is_shared_ant_avail(sc)
+    const unsigned awdlChan = sc->sc_awdl_channel;
+    const bool awdl2GHz = awdlChan && awdlChan < IEEE80211_CHAN_MAX &&
+        IEEE80211_IS_CHAN_2GHZ(&sc->sc_ic.ic_channels[awdlChan]);
+    const uint8_t preferred = awdl2GHz && !iwm_coex_is_shared_ant_avail(sc)
         ? sc->non_shared_ant : 0;
     const uint8_t antenna = ItlAWDL::iwmTxAntenna(iwm_fw_valid_tx_ant(sc), preferred);
     unsigned rate = ItlAWDL::iwmTxLegacyMbps(kind);
@@ -3950,6 +3979,33 @@ iwm_newstate_task(void *psc)
     if (ostate == IEEE80211_S_SCAN) {
         if (nstate == ostate) {
             if (sc->sc_flags & IWM_FLAG_SCANNING) {
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+                // -itlawdlunassoc: a lost scan-complete notification leaves
+                // IWM_FLAG_SCANNING set and the interface parked in SCAN forever,
+                // so every later WCL scan/join times out and Wi-Fi stops
+                // reconnecting. The AWDL tick that also clears this is blocked
+                // while IWM_FLAG_SHUTDOWN is set, so recover here instead once
+                // the scan has been held for 8 s.
+                if (that->awdlStandaloneEnabled && that->awdlScanHeldUS &&
+                    !that->iwm_awdl_associated_channel()) {
+                    uint64_t abs = 0, ns = 0;
+                    clock_get_uptime(&abs);
+                    absolutetime_to_nanoseconds(abs, &ns);
+                    const uint64_t now = ns / 1000;
+                    if (now - that->awdlScanHeldUS > 8000000ULL) {
+                        sc->sc_flags &= ~(IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN);
+                        that->awdlScanHeldUS = 0;
+                        // Mark the scan as "ended" so the standalone scan trigger
+                        // waits its normal 20 s before tearing the listener down
+                        // again, instead of wedging on a lost completion forever.
+                        that->awdlLastScanEndUS = now;
+                        that->awdlScanTriggerPending = false;
+                        that->awdlRealScanRequested = false;
+                        ++that->awdlStaleScanClears;
+                        goto next_scan;
+                    }
+                }
+#endif
                 //                    refcnt_rele_wake(&sc->task_refs);
                 splx(s);
                 return;
@@ -3997,11 +4053,33 @@ iwm_newstate_task(void *psc)
             err = that->iwm_scan(sc);
             if (err)
                 break;
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+            // -itlawdlunassoc: an unassociated interface lives in this SCAN loop and
+            // the scan path returns early (before the out: block below), so the
+            // AWDL timer would otherwise never be re-armed after iwm_init_hw's
+            // stop_device reset cancelled the attach-time arm.
+            if (that->awdlStandaloneEnabled)
+                that->iwm_awdl_arm(250);
+#endif
             //            refcnt_rele_wake(&sc->task_refs);
             splx(s);
             return;
             
         case IEEE80211_S_AUTH:
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+            // -itlawdlunassoc: while unassociated the standalone listener owns
+            // phyctxt[0] (listener-only MAC + binding). iwm_auth() switches that
+            // same PHY context to the AP channel and adds the station MAC; if the
+            // listener is still bound here, the two MAC contexts fight over the
+            // PHY and the auth/assoc exchange can miss frames until airportd's
+            // 10 s join timeout aborts it. Tear the listener down first so the
+            // join starts from a clean PHY.
+            if (that->awdlStandaloneEnabled && that->awdlStandaloneBound) {
+                const int rm = that->iwm_awdl_remove();
+                if (rm && rm != EBUSY)
+                    XYLog("%s: standalone teardown before auth: %d\n", DEVNAME(sc), rm);
+            }
+#endif
             err = that->iwm_auth(sc);
             break;
             
@@ -4021,6 +4099,10 @@ out:
             sc->sc_newstate(ic, nstate, arg);
 #if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
             if (nstate == IEEE80211_S_RUN)
+                that->iwm_awdl_arm(250);
+            else if (that->awdlStandaloneEnabled && nstate <= IEEE80211_S_SCAN)
+                // -itlawdlunassoc: keep the standalone listener ticking while the
+                // interface is up without a joined network (SCAN/INIT).
                 that->iwm_awdl_arm(250);
 #endif
         }
@@ -4087,6 +4169,17 @@ iwm_endscan(struct iwm_softc *sc)
         return;
     
     sc->sc_flags &= ~(IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN);
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+    awdlScanHeldUS = 0;
+    awdlRealScanRequested = false;
+    if (awdlStandaloneEnabled) {
+        uint64_t abs = 0, ns = 0;
+        clock_get_uptime(&abs);
+        absolutetime_to_nanoseconds(abs, &ns);
+        awdlLastScanEndUS = ns / 1000;
+        awdlScanTriggerPending = false;
+    }
+#endif
     ieee80211_end_scan(&ic->ic_if);
 }
 
@@ -4627,6 +4720,9 @@ iwm_stop(struct _ifnet *ifp)
     IEEE80211_ADDR_COPY(in->in_macaddr, etheranyaddr);
     
     sc->sc_flags &= ~(IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN);
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+    awdlScanHeldUS = 0;
+#endif
     sc->sc_flags &= ~IWM_FLAG_MAC_ACTIVE;
     sc->sc_flags &= ~IWM_FLAG_BINDING_ACTIVE;
     sc->sc_flags &= ~IWM_FLAG_STA_ACTIVE;

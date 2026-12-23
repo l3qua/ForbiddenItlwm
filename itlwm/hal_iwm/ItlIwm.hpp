@@ -513,6 +513,8 @@ public:
     // work loop and need the peer schedule and the synced peer's address.
     ItlAWDL::PeerSchedule &iwmAwSyncSched() { return awdlAwSyncSched; }
     const uint8_t *iwmAwSyncAddr() const { return awdlAwSyncAddr; }
+    // -itlawdlunassoc: WCL.cpp asks whether the standalone listener may run unassociated.
+    bool iwmAwdlStandaloneActive() const { return awdlStandaloneEnabled; }
 #endif
 
 #if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
@@ -523,6 +525,7 @@ private:
     void iwm_awdl_tick();
     bool iwm_awdl_active(struct iwm_softc *);
     unsigned iwm_awdl_associated_channel();
+    unsigned iwm_awdl_standalone_channel();
     unsigned iwm_awdl_station_channel();
     bool iwm_awdl_channel_permitted(unsigned);
     bool iwm_awdl_channel_listen_permitted(unsigned);
@@ -550,6 +553,14 @@ private:
     CTimeout *awdlTimer;
     struct task awdlTask;
     bool awdlEnabled, awdlTxEnabled, awdlDataRxPromiscEnabled, awdlBlocked, awdlBusy, awdlMacAdded, awdlBound;
+    // -itlawdlunassoc: with Wi-Fi on but no network joined, keep the AWDL listener
+    // bound to the idle station PHY on an allowed AWDL channel (standalone, no
+    // station MAC in the binding) so AirDrop does not need an association.
+    bool awdlStandaloneEnabled = false;
+    bool awdlStandaloneBound = false;
+    bool awdlStandalonePhyDirty = false;
+    unsigned awdlStandaloneChannel = 0;
+    int awdlStandalonePhyResult = 0;
     bool awdlForceMode, awdlDeviceMatch, awdlFirmwareMatch;
     bool awdlRxSampleEnabled;
     bool awdlRocEnabled, awdlRocBlocked, awdlRocPlanEnabled, awdlRocPlanReady;
@@ -581,6 +592,8 @@ private:
     ItlAWDL::PeerSchedule awdlAwSyncSched = {};
     uint8_t awdlAwSyncAddr[6] = {};
     uint64_t awdlAwSyncHeardUS = 0;
+    uint64_t awdlBigTxUS = 0;
+    uint64_t awdlBigRxUS = 0;
     uint32_t awdlAwSyncSent = 0, awdlAwSyncDefer = 0, awdlAwSyncUnknown = 0;
     uint32_t awdlAwSyncLate = 0, awdlAwSyncReset = 0;
     uint8_t awdlRocTxChannel;
@@ -627,6 +640,16 @@ private:
         uint8_t lastTryCount = 0;
     } awdlRocTx;
     unsigned awdlEpoch, awdlAdds, awdlRemoves, awdlFaults, awdlRecovers = 0;
+    unsigned awdlStaleScanClears = 0;
+    uint64_t awdlScanBlockedSince = 0;
+    uint64_t awdlLastScanEndUS = 0;
+    uint64_t awdlScanHeldUS = 0;
+    bool awdlScanTriggerPending = false;
+    uint64_t awdlScanTriggerAtUS = 0;
+    // Set by iwm_awdl_tick() when it explicitly wants a real firmware scan; it
+    // overrides the iwm_scan() hold-back so the periodic Wi-Fi discovery scan
+    // still runs even though the last scan was recent.
+    bool awdlRealScanRequested = false;
     // Stall recovery rebuilds the context when completions go quiet. l3qua reports
     // that it breaks AirDrop on the AC 9461 and that disabling it restores transfers,
     // so it is off by default and enabled only by -itlawdliwmstallrec.
@@ -645,7 +668,7 @@ private:
     int apGo3Err = 0, apGo3Reset = 0, apGo3BeaconErr = 0;
     int apGo3BcnVer = -1, apGo3TxVer = -1;
     uint64_t awdlLastCompleteUS = 0;
-    unsigned awdlCandidateChannel;
+    unsigned awdlCandidateChannel = 0;
     uint8_t awdlCandidateAddr[IEEE80211_ADDR_LEN];
     uint32_t awdlPhy, awdlStationMac, awdlBindingStatus;
     uint64_t awdlReadyAt, awdlPublishAt;
