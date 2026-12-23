@@ -145,6 +145,7 @@ extern bool itlAWDLDefaults();
 #include <AWDLPeerSlot.hpp>
 #include <AWDLPeerCache.hpp>
 #include <AWDLChannelMix.hpp>
+#include <AWDLPeerSequences.hpp>
 #include <AWDLAirtime.hpp>
 #include <AWDLRxDup.hpp>
 #include <AWDLSchedRestart.hpp>
@@ -332,10 +333,10 @@ static uint32_t awdlCoexCountryPolls, awdlCoexCountryPollFinds, awdlCoexCountryP
 // (ITLAWDLCoexBeaconHints).
 static uint32_t awdlCoexBeaconHints;
 // Apple's AWDL 5 GHz channel, as the phone's own channel sequence (TLV 18) shows it: 149 where the country
-// allows it, else 44 (Japan, for example). The listener follows it, as a Mac would. 0 until a peer is heard.
-// It lapses after kAwdlCoexPeer5GLifeUS without a frame. It's kept across firmware restarts.
+// allows it, else 44 (Japan, for example). The listener follows it, as a Mac would (awdlPeerSequences). A sequence
+// lapses after kAwdlCoexPeer5GLifeUS without a frame. They're kept across firmware restarts.
+// awdlCoexPeer5G: the last one heard, for ITLAWDLCoexPeer5GHz only. 0 until a peer is heard.
 static uint8_t awdlCoexPeer5G;
-static uint64_t awdlCoexPeer5GUS;
 static uint32_t awdlCoexPeer5GFrames, awdlCoexPeer5GChanges;
 constexpr uint64_t kAwdlCoexPeer5GLifeUS = 600000000ULL;
 // The first channel of the 80 MHz block a listener channel belongs to: 149-161 or 36-48. 0 otherwise.
@@ -7654,8 +7655,11 @@ static uint16_t awdlCoexHintCountry;
 static uint32_t awdlCoexCountryUnusableAnswers, awdlCoexHintClears;
 // How many beacon hints the last country change kept (#21).
 static uint32_t awdlCoexHintsKept;
-// The phone's latest 16-slot channel sequence (TLV 18) (#24, #21): which channels it spends its slots on. The
-// listener's channel picker follows the 5 GHz AWDL channel it names (awdlCoexPeerNames).
+// Each nearby device's latest 16-slot channel sequence (TLV 18) (#24, #21): which channels it spends its slots on.
+// The listener's channel picker follows the 5 GHz AWDL channel they name (awdlCoexPeerNames): the peer macOS is
+// talking to, else the devices nearby together (AWDLPeerSequences.hpp, #68).
+static ItlAWDL::PeerSequences awdlPeerSequences;
+// The last sequence heard, from the peer with a station once there is one. Published only (ITLAWDLCoexPeerSequence).
 static uint8_t awdlCoexPeerSeq[16];
 static uint32_t awdlCoexPeerSeqFrames, awdlCoexPeerSeqChanges;
 // #45 diagnostics (AWDLChannelMix.hpp): the nearby devices' 5 GHz AirDrop channels, from every device's sync
@@ -13986,18 +13990,20 @@ iwx_rx_frame(struct iwx_softc *sc, mbuf_t m, int chanidx,
                         awdlSchedElectionSyncs += hasSync;
                     }
                 }
+                // Which 5 GHz channel Apple uses here, from each device's own channel sequence, heard on any
+                // channel. The channel picker follows them (awdlPeerSequences).
                 // #45: every device's 5 GHz AirDrop channel, for ITLAWDLPeerChannels (diagnostics only).
                 if (!(cf[10] & 1) && !fromOwnAddr) {
                     uint8_t seq[16];
                     if (awdlCoexPeerSequence(cf, coexLen, seq)) {
+                        awdlPeerSequences.note(cf + 10, seq, heardUS);
                         ++awdlPeerChanFrames;
                         if (awdlPeerChanMix.note(cf + 10, uint8_t(awdlCoexPeerChannel(seq)), heardUS,
                                                  kAwdlPeerChanLifeUS))
                             awdlCoexPublish();
                     }
                 }
-                // Which 5 GHz channel Apple uses here, from the peer's own channel sequence, heard on any
-                // channel: 44 if its AWDL slots name it, else 149 (the min rule). The channel picker follows it.
+                // The last sequence heard, for the published properties only.
                 if (!(cf[10] & 1) && !fromOwnAddr &&
                     (!awdlPeer.added || ItlAWDL::sameAddress(cf + 10, awdlPeer.addr))) {
                     uint8_t seq[16];
@@ -14017,7 +14023,6 @@ iwx_rx_frame(struct iwx_softc *sc, mbuf_t m, int chanidx,
                             awdlCoexPeer5G = named;
                             awdlCoexPublish();
                         }
-                        awdlCoexPeer5GUS = heardUS;
                     }
                 }
                 // -itlschedsecondtx (step 2b): a peer's sync frames heard during an executed second-channel visit
@@ -22049,6 +22054,19 @@ awdlCoexWidthFor(struct iwx_softc *sc, unsigned c, bool allow20, uint8_t *w, uin
     }
 }
 
+// Whether `test` holds for the channel sequence of the peer macOS is talking to (data in the last
+// kAwdlCoexMoveQuietUS, or the peer with a station), else for any device heard in the last kAwdlPeerChanLifeUS
+// (AWDLPeerSequences.hpp, #68). A sequence counts for kAwdlCoexPeer5GLifeUS.
+template <typename Test>
+static bool awdlCoexAnyPeer(Test test)
+{
+    ItlAWDL::DataPeer peers[16];
+    uint64_t dataNowUS = 0;
+    const unsigned n = itlAWDLDataPeers(peers, unsigned(nitems(peers)), kAwdlCoexMoveQuietUS, &dataNowUS);
+    return awdlPeerSequences.any(ItlAWDL::talkingPeer(peers, n, awdlPeer.added ? awdlPeer.addr : nullptr),
+                                 awdlUptimeUS(), kAwdlPeerChanLifeUS, kAwdlCoexPeer5GLifeUS, test);
+}
+
 static int
 awdlCoexPickOwn(struct iwx_softc *sc, uint8_t *width)
 {
@@ -22075,15 +22093,16 @@ awdlCoexPickOwn(struct iwx_softc *sc, uint8_t *width)
         return awdlCoexWidthFor(sc, c, allow20, w, &overlap);
     };
     // The min rule (PR #21): what the phone's AWDL slots name, while it was heard in the last 10 minutes.
-    const bool peerFresh = awdlCoexPeer5G && awdlUptimeUS() - awdlCoexPeer5GUS < kAwdlCoexPeer5GLifeUS;
-    const unsigned peerCh = peerFresh ? awdlCoexPeerChannel(awdlCoexPeerSeq) : 0U;
+    const bool peerFresh = awdlCoexAnyPeer([](const uint8_t *) { return true; });
     // On merge: only while the peer itself is seen on 44, in any slot (its Wi-Fi slots count here), so the
     // flag never keeps the listener on 44 for a peer that never comes there.
-    const bool stationOn44 = awdlCoexStation44 && peerFresh && awdlCoexPeerVisits(awdlCoexPeerSeq, 44) &&
+    const bool stationOn44 = awdlCoexStation44 &&
+        awdlCoexAnyPeer([](const uint8_t *seq) { return awdlCoexPeerVisits(seq, 44); }) &&
         ic->ic_state == IEEE80211_S_RUN && ic->ic_bss && ic->ic_bss->ni_chan &&
         ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan) == 44;
-    const bool names44 = peerCh == 44 || stationOn44;
-    const bool names149 = peerFresh && awdlCoexPeerNames(awdlCoexPeerSeq, 149);
+    const bool names44 = stationOn44 ||
+        awdlCoexAnyPeer([](const uint8_t *seq) { return awdlCoexPeerChannel(seq) == 44; });
+    const bool names149 = awdlCoexAnyPeer([](const uint8_t *seq) { return awdlCoexPeerNames(seq, 149); });
     int pick = 0;
     uint8_t w = IWX_PHY_VHT_CHANNEL_MODE20;
     // Search on 6 (#35): with no device's schedule heard, a listener on 149 never hears a phone that uses only
@@ -22171,7 +22190,8 @@ awdlCoexPickOwn(struct iwx_softc *sc, uint8_t *width)
         // #122: substitute the listener's channel for macOS's unusable one (see awdlSchedSub).
         const unsigned subPick = pick > 0 ? unsigned(pick) : 0U;
         if (ItlAWDL::substitutionUpdate(awdlSchedSubst, awdlSchedSub, macCh, macFollowed, subPick,
-                                        subPick && peerFresh && awdlCoexPeerNames(awdlCoexPeerSeq, subPick),
+                                        subPick && awdlCoexAnyPeer([subPick](const uint8_t *seq) {
+                                            return awdlCoexPeerNames(seq, subPick); }),
                                         awdlUptimeUS(), kAwdlSchedSubHoldUS))
             awdlSchedSpPublish();
         if (macCh != awdlSchedMacChanWant || unsigned(pick) != awdlSchedMacChanPicked) {
@@ -23828,9 +23848,12 @@ awdlSchedFollowPlan(struct iwx_softc *sc, uint64_t nowUS)
         if (rtNoCh6 && ch6Ready)
             ++awdlSchedCh6SuppressedRealtime;
         const bool ch6Allowed = !rtNoCh6 && ch6Ready;
-        if (awdlSchedCh6Peer && usable && ch6Allowed && awdlCoexPeer5GUS && nowUS - awdlCoexPeer5GUS < kAwdlSchedCh6PeerFreshUS) {
+        // The schedule peer's own sequence (its Block Ack peer once there is one).
+        const ItlAWDL::PeerSequences::Entry *ch6Peer = !awdlSchedCh6Peer ? nullptr :
+            awdlPeerSequences.find(awdlPeer.added ? awdlPeer.addr : awdlCoexSchedPeer);
+        if (ch6Peer && usable && ch6Allowed && ItlAWDL::PeerSequences::age(*ch6Peer, nowUS) < kAwdlSchedCh6PeerFreshUS) {
             for (unsigned n = 0; n < 16; ++n)
-                if (awdlCoexPeerSeq[n] == kAwdlSchedCh6Channel && ch6Plan[n] != kAwdlSchedCh6Channel &&
+                if (ch6Peer->seq[n] == kAwdlSchedCh6Channel && ch6Plan[n] != kAwdlSchedCh6Channel &&
                     ch6Plan[n] != uint8_t(awdlCoexChannel)) {
                     ch6Plan[n] = kAwdlSchedCh6Channel;
                     ++ch6PeerAdded;
@@ -24373,15 +24396,14 @@ awdlCoexRetarget(struct iwx_softc *sc)
         return;
     }
     // From one usable 5 GHz channel to another (44 and 149), only on a choice that held for
-    // kAwdlCoexMoveSettleUS and not within kAwdlCoexMoveQuietUS of AWDL data (#68). The choice follows the
-    // last channel sequence heard from any nearby device, which can alternate every few seconds, and each
-    // move also drops the block-ack peer, so a transfer was cut off by the next one. A channel the map
+    // kAwdlCoexMoveSettleUS and not within kAwdlCoexMoveQuietUS of AWDL data (#68): the devices nearby come and
+    // go, and each move also drops the block-ack peer, so a transfer was cut off by the next one. A channel the map
     // withdrew, and moves to or from 6, aren't held.
     // Not held when the peer never comes to the channel the listener is on (no slot names it, its Wi-Fi slots
     // included) and does come to the new one: staying helps nobody (a 44-only phone heard while on 149, #35).
-    const bool peerSeqFresh = awdlCoexPeer5G && now - awdlCoexPeer5GUS < kAwdlCoexPeer5GLifeUS;
-    const bool haveUnvisited = peerSeqFresh && have > 0 && have <= 255 &&
-        !awdlCoexPeerVisits(awdlCoexPeerSeq, unsigned(have)) && awdlCoexPeerVisits(awdlCoexPeerSeq, unsigned(want));
+    const bool haveUnvisited = have > 0 && have <= 255 &&
+        !awdlCoexAnyPeer([have](const uint8_t *seq) { return awdlCoexPeerVisits(seq, unsigned(have)); }) &&
+        awdlCoexAnyPeer([want](const uint8_t *seq) { return awdlCoexPeerVisits(seq, unsigned(want)); });
     if (haveUnvisited && awdlCoexSettleWant)
         awdlCoexSettleWant = 0;
     if (rtgStep == RtgStep::Normal && !safetyNarrowing && !haveUnvisited && !awdlCoexMovePending && want != 6 &&

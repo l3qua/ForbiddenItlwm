@@ -198,4 +198,6 @@ a=s.index('iwx_rx_mpdu_mq(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib
 # every receive check and the hand-off are unchanged).
 # AWDLTidFlows.hpp: a peer's answer or DELBA for a send session on a TID beside 0 goes to that TID's flow (two blocks
 # in the management branch; every receive check and the hand-off are unchanged).
-a=s.index('iwx_rx_frame(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='de20c5c429d1477f6489bc2992c8c491e7c5dcd1284ff09a7bdc66aece9e72db'
+# AWDLPeerSequences.hpp (#68): each device's channel sequence is kept from its action frame (one call; the time of the
+# last one heard is gone; every receive check and the hand-off are unchanged).
+a=s.index('iwx_rx_frame(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='32c37fd23f127d84990523083aa4834b6f034e4469421b7e80c41996cb36113c'
