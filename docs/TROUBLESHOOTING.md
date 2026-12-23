@@ -58,6 +58,7 @@ If `ItlwmChannelsInfoLast` shows a country other than yours, a nearby network pr
 Seen with the router on channel 44 and the other device on the same network. That device's channel sequence then has 44 in most slots, its Wi-Fi slots included, and 149 in a few AWDL slots, for example `<2c2c952c2c2c2c2c06952c9595952c2c>`. The listener follows it to 149; when a later sequence leaves 149 out, it comes back to 44.
 
 - **From 0.6.0-beta.2** the listener moves between two 5 GHz channels only once the same choice has held for 60 s and no AirDrop data has flowed for 30 s, so it no longer moves every few seconds or during a transfer. `ITLAWDLCoexMovesSettleDropped` counts the choices that changed before they settled.
+- **From 0.8.0-alpha.2** the choice follows the device macOS is exchanging data with, and otherwise all devices nearby together, so two devices with different sequences no longer make it alternate.
 - **Test flag:** add `-itlawdlsta44`. While the Mac's own Wi-Fi is on 44 and the other device is seen on 44 too, the listener then stays on 44 and shares the station's channel. `ITLAWDLCoexStation44` shows Yes, and `ITLAWDLCoexMoves` should stay at 0. Confirmed with a MacBook Air M1 on an AX200 (27 MB/s to the hackintosh, 20 MB/s from it); not tested with iPhones, so please report your result.
 - **Without the flag:** move the router off 44. On 100 and up the listener keeps 44 at 80 MHz to itself, but the radio then time-shares between the two channels.
 
