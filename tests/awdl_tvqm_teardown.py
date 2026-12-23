@@ -224,6 +224,7 @@ static inline bool awdlCoexOrphanMatches(const struct iwx_softc *sc, int qid, bo
 static inline void *awdlPeerForTxQueueInGen(const struct iwx_softc *sc, int qid, bool allowPrevious = false) {
     return awdlGenMatches(sc, awdlCoexBaGen, allowPrevious) ? awdlPeerForTxQueue(qid) : nullptr;
 }
+static inline void *awdlFlowForTxQueueInGen(const struct iwx_softc *, int, bool = false) { return nullptr; }
 static std::vector<int> mapSizes;      // the packet maps made, in order
 static int bigMapsLeft = -1;           // 12 KB maps that still succeed; -1 no limit
 static int bus_dmamap_create(DmaTag *, int size, int, int, int, int, void **m) {

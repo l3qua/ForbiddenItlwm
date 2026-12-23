@@ -104,6 +104,7 @@ with tempfile.TemporaryDirectory(prefix="forbidden-lqm-") as directory:
     subprocess.run([output], check=True)
 subprocess.run(["python3", str(root / "tests/awdl_tx_park.py")], check=True)
 subprocess.run(["python3", str(root / "tests/awdl_amsdu_send.py")], check=True)
+subprocess.run(["python3", str(root / "tests/awdl_tid_flows.py")], check=True)
 subprocess.run(["python3", str(root / "tests/bss_amsdu_driver.py")], check=True)
 subprocess.run(["python3", str(root / "tests/iwx_ba_sessions.py")], check=True)
 subprocess.run(["python3", str(root / "tests/iwm_scan_stuck.py")], check=True)

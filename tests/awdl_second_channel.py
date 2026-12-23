@@ -96,6 +96,8 @@ struct iwx_softc;
 static bool awdlCoexWidthFor(iwx_softc *, unsigned, bool, uint8_t *w, uint8_t *) { *w = widthAllowed; return widthFits; }
 static ItlAWDL::PeerSlot awdlPeers[ItlAWDL::kMaxPeerSlots];
 static ItlAWDL::PeerSlot &awdlPeer = awdlPeers[0];
+static int flowsQueuedSlot = -1;   // the slot whose other TIDs have frames in the firmware (AWDLTidFlows.hpp)
+static bool awdlFlowsQueued(const iwx_softc *, const ItlAWDL::PeerSlot &p) { return int(&p - awdlPeers) == flowsQueuedSlot; }
 static uint64_t awdlUptimeUS() { return nowUS; }
 static void awdlSchedSpPublish() {}
 static unsigned commands;
@@ -246,6 +248,9 @@ int main() {
         sc.txq[3].queued = 1;
         assert(!driver.awdlSchedSecondRetune(&sc, 44) && !commands && awdlSchedSecondDraining);
         sc.txq[3].queued = 0;
+        flowsQueuedSlot = int(q);
+        assert(!driver.awdlSchedSecondRetune(&sc, 44) && !commands);
+        flowsQueuedSlot = -1;
         assert(driver.awdlSchedSecondRetune(&sc, 44));
     }
     reset(sc);

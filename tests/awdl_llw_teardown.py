@@ -129,6 +129,7 @@ static IOReturn itlRxEnqueue(IOEventSource *, ItlSkywalkPacketView **, int, int)
     ++rxEnqueueCalls;
     return mockRxEnqueueReturn;
 }}
+static unsigned itlPacketGetTrafficClass(ItlSkywalkPacketView *) {{ return 7; }}
 static const uint8_t *itlPacketFrame(ItlSkywalkPacketView *p, UInt32 *len) {{
     static const uint8_t dummy[32]{{}};
     *len = 32;
@@ -193,7 +194,10 @@ struct ItlAWDLInterface : OSObject {{
     uint8_t localFrameAddress[6]{{}};
     uint32_t addressSetCalls = 0;
     IOLock *ensureConfigurationLock() {{ return &cfgLock; }}
-    bool enqueueLowLatencyTransmit(const uint8_t *, size_t) {{ return mockEnqueueTxOk; }}
+    bool enqueueLowLatencyTransmit(const uint8_t *, size_t, uint8_t packetClass) {{
+        assert(packetClass == 3);   // macOS's class for the packet, cut to its two bits
+        return mockEnqueueTxOk;
+    }}
     void setProperty(const char *, bool) {{ events.push_back("awdlSetActiveFalse"); }}
     void setProperty(const char *, uint32_t, unsigned) {{}}
     void destroyCompanionLLW();

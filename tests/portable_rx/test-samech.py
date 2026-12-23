@@ -194,4 +194,6 @@ a=s.index('iwx_rx_mpdu_mq(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib
 # Non-WCL (Sonoma/Ventura): nativeScan sets ic_native_scan_active so directed scan beacons/probe responses pass ch6/coex isolation (WCL path unchanged).
 # ITLAWDLCoexDataRxTids: each unicast data frame to this Mac is counted by its TID (one counter before the checks;
 # every receive check and the hand-off are unchanged).
-a=s.index('iwx_rx_frame(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='8a2f67278e2350a1c9d675ca882418f6b93ef16f37288daec6e2694408cb0cfa'
+# AWDLTidFlows.hpp: a peer's answer or DELBA for a send session on a TID beside 0 goes to that TID's flow (two blocks
+# in the management branch; every receive check and the hand-off are unchanged).
+a=s.index('iwx_rx_frame(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='de20c5c429d1477f6489bc2992c8c491e7c5dcd1284ff09a7bdc66aece9e72db'

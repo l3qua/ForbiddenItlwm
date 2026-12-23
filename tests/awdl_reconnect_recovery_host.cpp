@@ -19,6 +19,7 @@
 #include "ItlNativeScan.hpp"
 // PEER_SLOT
 static void awdlPeerHoldFree(unsigned) {}   // held further-slot frames (none in these tests)
+static unsigned awdlFlowsDrop(unsigned) { return 0; }   // the other TIDs' queues (tests/awdl_tid_flows.py)
 #define htole32 OSSwapHostToLittleInt32
 #define htole16 OSSwapHostToLittleInt16
 #define IEEE80211_ADDR_COPY(dst, src) memcpy(dst, src, 6)

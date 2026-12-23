@@ -44,6 +44,10 @@ extern "C" IOReturn itlPacketSetHeadroom(ItlSkywalkPacketView *, unsigned char)
     __asm__("__ZN22IOSkywalkNetworkPacket11setHeadroomEh");
 extern "C" IOReturn itlPacketSetLinkHeaderLength(ItlSkywalkPacketView *, unsigned char)
     __asm__("__ZN22IOSkywalkNetworkPacket19setLinkHeaderLengthEh");
+// The packet's class: 0 best effort, 1 background, 2 video, 3 voice (kern_packet_get_traffic_class). Only reads the
+// packet's kernel handle, on every version from 13.7.8 to 26.7.3.
+extern "C" unsigned int itlPacketGetTrafficClass(ItlSkywalkPacketView *)
+    __asm__("__ZN22IOSkywalkNetworkPacket15getTrafficClassEv");
 // Where the frame starts: macOS's output packets carry headroom before it.
 extern "C" unsigned short itlPacketGetDataOffset(const ItlSkywalkPacketView *)
     __asm__("__ZNK15IOSkywalkPacket13getDataOffsetEv");

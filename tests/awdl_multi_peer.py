@@ -27,6 +27,11 @@ bodies = "\n".join([
     static("static void awdlPeerHoldFree(unsigned slot)"),
     "static uint8_t awdlPeerIndex(const ItlAWDL::PeerSlot &slot) { return uint8_t(&slot - awdlPeers); }",
     source[source.index("struct AwdlSendingPeer {"):source.index("\n};\n", source.index("struct AwdlSendingPeer {")) + 4],
+    source[source.index("constexpr unsigned kAwdlFlowHoldMax = 128;"):source.index("// While a slot's management frames are being sent (RAII).")],
+    "constexpr uint32_t kAwdlCoexBaTxQueuedMax = 128;",
+    static("static bool awdlFlowsQueued("),
+    static("static bool awdlFlowsHeld("),
+    static("static uint16_t awdlTidDisable("),
     static("static bool awdlPeerAnyAdded()"),
     static("static void awdlCoexBaFail(ItlAWDL::PeerSlot &slot, int gen)"),
     static("static void awdlNoteDropped(const ItlAWDL::PeerSlot &p)"),
@@ -65,6 +70,7 @@ program = r'''
 #include <AWDLCacheStations.hpp>
 #include <AWDLDroppedSessions.hpp>
 #include <AWDLBaTxRules.hpp>
+#include <AWDLTidFlows.hpp>
 #define ITL_AWDL_NATIVE 1
 #define htole16(x) (x)
 #define htole32(x) (x)

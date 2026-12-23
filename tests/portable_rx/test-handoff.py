@@ -26,6 +26,9 @@ static uint32_t awdlCoexToken=8,awdlCoexPeerHandoffErrors,awdlCoexPeerHandoffRet
 static ItlAWDL::BoundedFifo<int,4> awdlPeerHold[ItlAWDL::kMaxPeerSlots];
 static uint32_t awdlPeerTableEpoch(){uint32_t sum=0;for(unsigned i=0;i<awdlPeerSlotsUsable;++i)sum+=awdlPeers[i].epoch;return sum;}
 static int removedSlot=-1;
+static bool flowsHeld,flowsQueued;
+static bool awdlFlowsHeld(const ItlAWDL::PeerSlot&p){return flowsHeld&&&p==awdlPeers;}
+static bool awdlFlowsQueued(SC*,const ItlAWDL::PeerSlot&p){return flowsQueued&&&p==awdlPeers;}
 static bool enabled=true,known=true;
 static int awdlCoexQueue=1,softwareQueued;
 static int removeBehavior,removeCalls;
@@ -57,7 +60,7 @@ static void reset(){
  for(auto&q:awdlPeers)q=ItlAWDL::PeerSlot{};for(auto&f:awdlPeerHold){int x;while(f.pop(x)){}}awdlPeerSlotsUsable=1;removedSlot=-1;awdlCoexPeerHandoffLastSlot=99;
  hardware=SC{};enabled=known=awdlCoexBaPeerAdded=true;awdlCoexToken=8;awdlCoexBaPeerEpoch=9;
  awdlCoexPeerHandoff={};awdlCoexBaRequestsPending.clear();clockUS=10000000;awdlCoexBaPeerLastUS=6000000;
- softwareQueued=awdlCoexBaAnswerLength=0;awdlCoexResumePending=awdlCoexBaQueueAllocPending=false;
+ softwareQueued=awdlCoexBaAnswerLength=0;flowsHeld=flowsQueued=false;awdlCoexResumePending=awdlCoexBaQueueAllocPending=false;
  awdlCoexDelbaWaitTid=-1;awdlCoexQueue=1;awdlCoexBaTxQueue=2;removeBehavior=removeCalls=0;awdlCoexPeerHandoffErrors=awdlCoexPeerHandoffRetired=0;
  assert(awdlCoexPeerHandoff.note(request(),clockUS,7,8,9));
 }
@@ -70,12 +73,13 @@ int main(){unsigned cases=0;
   task();assert(!removeCalls&&!awdlCoexPeerHandoff.valid&&awdlCoexBaRequestsPending.empty());++cases;
  }
  // Every queue and pending-control guard independently protects an old station.
- for(int guard=0;guard<12;++guard){reset();
+ for(int guard=0;guard<14;++guard){reset();
   switch(guard){case 0:softwareQueued=1;break;case 1:hardware.txq[1].queued=1;break;
    case 2:hardware.txq[2].queued=1;break;case 3:awdlCoexBaAnswerLength=33;break;
    case 4:assert(awdlCoexBaRequestsPending.note(request()));break;case 5:awdlCoexResumePending=true;break;
    case 6:awdlCoexBaQueueAllocPending=true;break;case 7:awdlCoexDelbaWaitTid=0;break;
-   case 8:awdlCoexBaPeerLastUS=clockUS;break;case 9:awdlCoexQueue=-1;break;case 10:awdlCoexBaTxQueue=4;break;case 11:awdlCoexBaTxQueue=-2;break;}
+   case 8:awdlCoexBaPeerLastUS=clockUS;break;case 9:awdlCoexQueue=-1;break;case 10:awdlCoexBaTxQueue=4;break;case 11:awdlCoexBaTxQueue=-2;break;
+   case 12:flowsHeld=true;break;case 13:flowsQueued=true;break;}
   task();assert(!removeCalls&&awdlCoexBaPeerAdded);++cases;
  }
  // Actual task post-wait logic: transport error, new generation/listener/owner,

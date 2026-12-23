@@ -130,12 +130,13 @@ struct RealTimePeers {
     }
 };
 
-// Whether an Ethernet frame goes ahead of bulk data: everything from llw0, and IPv6 packets on awdl0 whose traffic
-// class macOS set to a video or voice value (user priority 4 to 7, the top three bits: Universal Control's event
-// stream is 0xc0). A socket has one class, so this never reorders packets within a connection.
-inline bool realTimeFrame(const uint8_t *ethernet, size_t length, bool lowLatency)
+// Whether an Ethernet frame goes ahead of bulk data: everything from llw0, and on awdl0 packets macOS put in the video
+// or voice class (packetClass 2 and 3, AWDLTidFlows.hpp) or IPv6 packets whose traffic class has a video or voice
+// value (user priority 4 to 7, the top three bits: Universal Control's event stream is 0xc0). A socket has one class,
+// so this never reorders packets within a connection.
+inline bool realTimeFrame(const uint8_t *ethernet, size_t length, bool lowLatency, uint8_t packetClass = 0)
 {
-    if (lowLatency)
+    if (lowLatency || packetClass >= 2)
         return true;
     if (!ethernet || length < 14 + 40 || ethernet[12] != 0x86 || ethernet[13] != 0xdd || ethernet[14] >> 4 != 6)
         return false;

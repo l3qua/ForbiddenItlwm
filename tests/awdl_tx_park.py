@@ -12,13 +12,14 @@ program = r'''
 #include <AWDLObservation.hpp>
 #include <AWDLTxPass.hpp>
 #include <AWDLRealTime.hpp>
+#include <AWDLTidFlows.hpp>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
 #include <vector>
 static unsigned max(unsigned x, unsigned y) { return x > y ? x : y; }
 struct ItlAWDLInterface {
-    struct TransmitFrame { uint16_t length; uint16_t next; uint32_t order; uint8_t lowLatency; uint8_t bytes[1514]; };
+    struct TransmitFrame { uint16_t length; uint16_t next; uint32_t order; uint8_t lowLatency; uint8_t packetClass; uint8_t bytes[1514]; };
     unsigned transmitFrameCount = 8, parkedFrameCount = 4;
     TransmitFrame transmitStore[8], parkedStore[8];   // the pass-list cases use 8 (parkedFrameCount)
     TransmitFrame *transmitFrames = transmitStore, *parkedFrames = parkedStore;
@@ -32,7 +33,8 @@ struct ItlAWDLInterface {
     TransmitFrame urgentStore[4];
     TransmitFrame *urgentFrames = urgentStore;
     unsigned urgentFrameCount = 4, urgentHead = 0, urgentQueued = 0, urgentPeak = 0, urgentAccepted = 0, urgentDropped = 0;
-    bool queueTransmit(const uint8_t *bytes, size_t length, bool lowLatency);
+    bool queueTransmit(const uint8_t *bytes, size_t length, bool lowLatency, uint8_t packetClass = 0);
+    uint8_t poppedClass = 0;
     ParkedPeer parkedPeerTable[parkedPeerMax] = {};
     unsigned parkedPeerCount = 0, parkedUsed = 0, parkedTableFull = 0;
     uint32_t parkedSerial = 0;
@@ -45,7 +47,7 @@ struct ItlAWDLInterface {
     // An IPv6 frame from us to `to`, `size` bytes of payload, its id in the payload.
     void push(const uint8_t *to, uint8_t id, size_t size) { assert(offer(to, id, size, 0, false)); }
     // The same with an IPv6 traffic class, or from llw0; whether the queue had room.
-    bool offer(const uint8_t *to, uint8_t id, size_t size, uint8_t trafficClass, bool llw) {
+    bool offer(const uint8_t *to, uint8_t id, size_t size, uint8_t trafficClass, bool llw, uint8_t packetClass = 0) {
         struct { uint8_t bytes[1514]; uint16_t length; } f;
         memset(f.bytes, 0, sizeof(f.bytes));
         memcpy(f.bytes, to, 6); memcpy(f.bytes + 6, localFrameAddress, 6);
@@ -55,7 +57,7 @@ struct ItlAWDLInterface {
         ip[8] = 0xfe; ip[9] = 0x80; ip[24] = 0xfe; ip[25] = 0x80;
         memcpy(ip + 40, "PARK", 4); ip[44] = id;
         f.length = uint16_t(14 + 40 + size);
-        return queueTransmit(f.bytes, f.length, llw);
+        return queueTransmit(f.bytes, f.length, llw, packetClass);
     }
 };
 '''
@@ -302,6 +304,27 @@ int main() {
         ItlAWDLInterface u; u.urgentFrames = nullptr;
         u.push(P, 1, 100);
         assert(u.offer(P, 2, 100, 0xc0, false) && pop(u, nullptr) == 1 && pop(u, nullptr) == 2);
+    }
+    {   // macOS's class comes out with its frame, from each queue and from the parked list; video and voice go first.
+        ItlAWDLInterface t; t.parkedFrameCount = 8;
+        assert(t.offer(P, 1, 1300, 0, false, 1) && t.offer(P, 2, 100, 0, false, 3) && t.offer(Q, 3, 100, 0, true, 2));
+        t.push(Q, 4, 100);
+        assert(t.urgentQueued == 2);
+        assert(pop(t, nullptr) == 2 && t.poppedClass == 3 && pop(t, nullptr) == 3 && t.poppedClass == 2);
+        assert(pop(t, P) == 4 && t.poppedClass == 0 && t.parkedQueued == 1);
+        assert(t.offer(P, 5, 100, 0, false, 3) && pop(t, P, true) == -1 && t.parkedQueued == 2);
+        assert(pop(t, nullptr) == 5 && t.poppedClass == 3 && pop(t, nullptr) == 1 && t.poppedClass == 1);
+    }
+    {   // A frame with a TID of its own is never packed with a TID 0 one; without the real-time queue it may be.
+        size_t w = 0;
+        for (int c = 0; c < 8; ++c) {
+            ItlAWDLInterface t;
+            assert(t.offer(P, 1, 100, 0, c > 3, uint8_t(c & 3)));
+            assert(t.popTransmitFor(out, sizeof(out), &w, P, 2000) == !c && (c || t.poppedClass == 0));
+            ItlAWDLInterface u; u.urgentFrames = nullptr;
+            assert(u.offer(P, 1, 100, 0, c > 3, uint8_t(c & 3)) && u.popTransmitFor(out, sizeof(out), &w, P, 2000));
+            assert(u.poppedClass == (c & 3));
+        }
     }
     puts("held peer's frames parked in order, others pass; A-MSDU next-frame take: passed (host mocks only)");
 }

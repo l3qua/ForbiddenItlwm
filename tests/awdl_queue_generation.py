@@ -31,7 +31,7 @@ stop_reset_block = stop_fn[stop_reset_start:stop_reset_end]
 # Extract the real production iwx_rx_tx_cmd queue classification + sc_tx_timer reset
 rx_tx_fn = extract_fn("void ItlIwx::\niwx_rx_tx_cmd(")
 rx_timer_start = rx_tx_fn.index("const bool coexQueue = awdlCoexQueueMatches(")
-rx_timer_end = rx_tx_fn.index("if (peerAggQueue)", rx_timer_start)
+rx_timer_end = rx_tx_fn.index("if (respFlow && ", rx_timer_start)
 rx_timer_block = rx_tx_fn[rx_timer_start:rx_timer_end]
 
 # Verify no unguarded AWDL queue checks remain in TX response / BA notif / TVQM ownership paths
@@ -41,7 +41,7 @@ for sig in ("void ItlIwx::\niwx_rx_tx_cmd_single(",
             "int ItlIwx::\niwx_tvqm_enable_txq("):
     body = extract_fn(sig)
     for forbidden in ("== awdlCh6TxQueue", "== awdlCoexQueue", "== awdlCoexOrphanQueue",
-                      "awdlPeerForTxQueue("):
+                      "awdlPeerForTxQueue(", "awdlFlows.forQueue("):
         assert forbidden not in body, f"{sig.strip()} still has unguarded {forbidden!r}"
 
 program = r"""
@@ -51,6 +51,7 @@ program = r"""
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <AWDLTidFlows.hpp>
 
 #define IWX_FLAG_SHUTDOWN 0x100
 #define IWX_DQA_CMD_QUEUE 0
@@ -112,6 +113,13 @@ static unsigned awdlPeerSlotsUsable = ItlAWDL::kMaxPeerSlots;
 static ItlAWDL::PeerSlot awdlPeers[ItlAWDL::kMaxPeerSlots];
 static unsigned peerHoldFreed[ItlAWDL::kMaxPeerSlots];
 static void awdlPeerHoldFree(unsigned slot) { ++peerHoldFreed[slot]; }
+static ItlAWDL::TidFlows awdlFlows;
+static unsigned awdlFlowsDrop(unsigned slot) {
+    for (auto &f : awdlFlows.flows)
+        if (f.used && f.slot == slot)
+            f = ItlAWDL::TidFlow{};
+    return 0;
+}
 static ItlAWDL::PeerSlot *awdlPeerForTxQueue(int qid)
 {
     if (qid < 0)
@@ -167,6 +175,7 @@ static void resetGlobals()
         awdlPeers[i] = ItlAWDL::PeerSlot{};
         peerHoldFreed[i] = 0;
     }
+    awdlFlows = ItlAWDL::TidFlows{};
 }
 
 int main()
@@ -176,7 +185,7 @@ int main()
 
     // 1. Stale AWDL queue numbers from generation 1 must NOT match in generation 2
     //    (must not swallow station sc_tx_timer reset, nor release station node refs in iwx_reset_tx_ring).
-    for (int kind = 0; kind < 4; ++kind) {
+    for (int kind = 0; kind < 5; ++kind) {
         resetGlobals();
         iwx_softc sc;
         sc.sc_generation = 2;
@@ -187,11 +196,12 @@ int main()
         if (kind == 1) { awdlCoexQueue = 2; awdlCoexGeneration = 1; }
         if (kind == 2) { awdlCoexOrphanQueue = 2; awdlCoexOrphanGen = 1; }
         if (kind == 3) { awdlPeers[0].txQueue = 2; awdlCoexBaGen = 1; }
+        if (kind == 4) { auto *f = awdlFlows.get(0, 1, 6, false, 0); f->queue = 2; awdlCoexBaGen = 1; }
 
         assert(!awdlCh6TxQueueMatches(&sc, 2));
         assert(!awdlCoexQueueMatches(&sc, 2));
         assert(!awdlCoexOrphanMatches(&sc, 2));
-        assert(awdlPeerForTxQueueInGen(&sc, 2) == nullptr);
+        assert(awdlPeerForTxQueueInGen(&sc, 2) == nullptr && awdlFlowForTxQueueInGen(&sc, 2) == nullptr);
 
         driver.runRxTimerCheck(&sc, 2);
         assert(sc.sc_tx_timer == 0);
@@ -209,7 +219,7 @@ int main()
     }
 
     // 2. Current generation queues MUST match (keep sc_tx_timer untouched; release AWDL node ref on reset).
-    for (int kind = 0; kind < 4; ++kind) {
+    for (int kind = 0; kind < 5; ++kind) {
         resetGlobals();
         iwx_softc sc;
         sc.sc_generation = 2;
@@ -220,6 +230,7 @@ int main()
         if (kind == 1) { awdlCoexQueue = 2; awdlCoexGeneration = 2; }
         if (kind == 2) { awdlCoexOrphanQueue = 2; awdlCoexOrphanGen = 2; }
         if (kind == 3) { awdlPeers[1].txQueue = 2; awdlCoexBaGen = 2; }
+        if (kind == 4) { auto *f = awdlFlows.get(1, 1, 6, false, 0); f->queue = 2; awdlCoexBaGen = 2; }
 
         driver.runRxTimerCheck(&sc, 2);
         assert(sc.sc_tx_timer == 5);
@@ -238,7 +249,7 @@ int main()
 
     // 3. During iwx_stop() (IWX_FLAG_SHUTDOWN set and sc_generation just incremented 1 -> 2),
     //    queues from sc_generation - 1 MUST release their node refs, while older generations (0) MUST NOT.
-    for (int kind = 0; kind < 4; ++kind) {
+    for (int kind = 0; kind < 5; ++kind) {
         resetGlobals();
         iwx_softc sc;
         sc.sc_generation = 2;
@@ -247,6 +258,7 @@ int main()
         if (kind == 1) { awdlCoexQueue = 2; awdlCoexGeneration = 1; }
         if (kind == 2) { awdlCoexOrphanQueue = 2; awdlCoexOrphanGen = 1; }
         if (kind == 3) { awdlPeers[0].txQueue = 2; awdlCoexBaGen = 1; }
+        if (kind == 4) { auto *f = awdlFlows.get(0, 1, 6, false, 0); f->queue = 2; awdlCoexBaGen = 1; }
 
         iwx_tx_ring ring;
         ring.qid = 2; ring.ring_count = 1; ring.queued = 1;
@@ -265,6 +277,7 @@ int main()
         if (kind == 1) { awdlCoexQueue = 2; awdlCoexGeneration = 1; }
         if (kind == 2) { awdlCoexOrphanQueue = 2; awdlCoexOrphanGen = 1; }
         if (kind == 3) { awdlPeers[0].txQueue = 2; awdlCoexBaGen = 1; }
+        if (kind == 4) { auto *f = awdlFlows.get(0, 1, 6, false, 0); f->queue = 2; awdlCoexBaGen = 1; }
 
         Packet pkt2; iwx_node node2; node2.in_ni.references = 1;
         ring.queued = 1; ring.data[0].m = &pkt2; ring.data[0].in = &node2;
@@ -303,5 +316,5 @@ with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-qgen-") as directory:
     src.write_text(program)
     out = Path(directory) / "test"
     subprocess.run(["xcrun", "clang++", "-std=c++14", "-fsanitize=address,undefined",
-                    str(src), "-o", str(out)], check=True)
+                    "-I" + str(root / "include"), str(src), "-o", str(out)], check=True)
     subprocess.run([str(out)], check=True)

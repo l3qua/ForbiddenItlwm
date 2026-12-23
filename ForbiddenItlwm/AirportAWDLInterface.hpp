@@ -7,6 +7,7 @@
 #include "AWDLInactiveProtocol.hpp"
 #include <AWDLTxPass.hpp>
 #include <AWDLRealTime.hpp>
+#include <AWDLTidFlows.hpp>
 #include <AWDLPeerCache.hpp>
 #if defined(ITL_VENTURA)
 #include <AWDLPeerRssiLog.hpp>
@@ -65,7 +66,8 @@ public:
     // Frames macOS has queued that the driver hasn't taken yet.
     unsigned queuedTransmit() const { return transmitQueued + urgentQueued + parkedQueued; }
     unsigned heldShortTransmit() const { return transmitHeldShort; }
-    bool enqueueLowLatencyTransmit(const uint8_t *bytes, size_t length);
+    uint8_t poppedPacketClass() const { return poppedClass; }   // of the frame the last of either returned
+    bool enqueueLowLatencyTransmit(const uint8_t *bytes, size_t length, uint8_t packetClass);
     bool hasCompanionLLW() const { return companionLLW != nullptr; }
     IOReturn initializeNetwork(IO80211Controller*, IOWorkLoop*, const ether_addr&);
     IOReturn receiveManagementFrame(IO80211Controller*, const uint8_t*, size_t, uint32_t, int32_t);
@@ -193,7 +195,10 @@ private:
     UInt32 acceptTransmit(IOSkywalkPacket *const *, UInt32);
     // Only under the shared gate. Each frame is a copy, so no packet waits on the radio.
     // next/order: for parked frames only, the next parked frame of the same peer and when it was parked.
-    struct TransmitFrame { uint16_t length; uint16_t next; uint32_t order; uint8_t lowLatency; uint8_t bytes[1514]; };
+    // packetClass: macOS's class for the packet, which picks its TID (AWDLTidFlows.hpp).
+    struct TransmitFrame {
+        uint16_t length; uint16_t next; uint32_t order; uint8_t lowLatency; uint8_t packetClass; uint8_t bytes[1514];
+    };
     IO80211Controller *ownerController = nullptr;
     ItlLLWInterface *companionLLW = nullptr;
     uint8_t llwParamsStorage[0x2c] = {};
@@ -216,7 +221,8 @@ private:
     unsigned urgentFrameCount = 0;
     TransmitFrame *urgentFrames = nullptr;
     unsigned urgentHead = 0, urgentQueued = 0, urgentPeak = 0, urgentAccepted = 0, urgentDropped = 0;
-    bool queueTransmit(const uint8_t *bytes, size_t length, bool lowLatency);
+    bool queueTransmit(const uint8_t *bytes, size_t length, bool lowLatency, uint8_t packetClass = 0);
+    uint8_t poppedClass = 0;
     unsigned transmitHeldShort = 0;  // Short frames kept in order behind a paused or full aggregate queue.
     unsigned transmitPopped = 0, transmitHeldMark = 0;
     IOSkywalkPacket *transmitDone[transmitFrameCapacity] = {};

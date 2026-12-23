@@ -144,7 +144,7 @@
 #include <HAL/ItlDriverInfo.hpp>
 #include <HAL/ItlDriverController.hpp>
 
-namespace ItlAWDL { struct MccSample; struct PeerSlot; }
+namespace ItlAWDL { struct MccSample; struct PeerSlot; struct TidFlow; }
 
 class ItlIwx : public ItlHalService, ItlDriverInfo, ItlDriverController {
     OSDeclareDefaultStructors(ItlIwx)
@@ -529,6 +529,11 @@ public:
     int    awdlCoexAmsduTry(struct iwx_softc *, ItlAWDL::PeerSlot &, mbuf_t);
     bool   awdlCoexPeerSendSingle(struct iwx_softc *, mbuf_t);
     void   awdlCoexPeerHoldDrain(struct iwx_softc *, unsigned &);
+    bool   awdlFlowTransmit(struct iwx_softc *, ItlAWDL::TidFlow &, mbuf_t);
+    bool   awdlFlowTake(struct iwx_softc *, ItlAWDL::PeerSlot &, uint8_t tid, mbuf_t);
+    void   awdlFlowDrain(struct iwx_softc *, unsigned &);
+    void   awdlFlowAskPass(struct iwx_softc *, ItlAWDL::PeerSlot &, ItlAWDL::TidFlow &, uint64_t);
+    bool   awdlFlowTask(struct iwx_softc *, int, uint32_t);
     void   awdlCoexStationTest(struct iwx_softc *);
     void   awdlCoexBaPauseStep(struct iwx_softc *);
     void   awdlCoexPeerPauseStep(struct iwx_softc *, ItlAWDL::PeerSlot &);
