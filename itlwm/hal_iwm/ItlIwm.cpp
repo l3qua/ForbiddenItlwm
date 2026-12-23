@@ -197,6 +197,9 @@ attach(IOPCIDevice *device)
                 PE_parse_boot_argn("-itlawdliwmba", &argument, sizeof(argument));
             awdlHtEnabled = awdlTxEnabled &&
                 PE_parse_boot_argn("-itlawdliwmht", &argument, sizeof(argument));
+            /* S2: 2x2 MIMO HT (MCS15) for AWDL unicast data. */
+            awdlMimo2x2 = awdlHtEnabled &&
+                PE_parse_boot_argn("-itlawdliwm2x2", &argument, sizeof(argument));
             awdlAwSyncEnabled = awdlEnabled &&
                 PE_parse_boot_argn("-itlawdliwmawsync", &argument, sizeof(argument));
             /* Stall recovery: off by default. l3qua confirmed on the AC 9461 that it breaks

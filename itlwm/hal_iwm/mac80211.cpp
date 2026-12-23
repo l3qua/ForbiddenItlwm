@@ -1886,8 +1886,15 @@ iwm_tx(struct iwm_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac,
             // 11n MCS7, single stream, 20 MHz: the station is already configured
             // FAT_EN_20MHZ | MIMO_EN_SISO, so only the rate field changes. HT is
             // bit 8, the MCS index lives in the low three bits.
+            // S2: with the 2x2 station flag the same bits carry MCS15 (NSS2 is
+            // the 0x8 bit of the HT MCS index) and antenna bits A+B.
+#if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
+            const bool mimo2 = awdlMimo2x2 && awdlAntenna == IWM_ANT_AB;
+#else
+            const bool mimo2 = false;
+#endif
             tx->rate_n_flags = htole32((uint32_t(awdlAntenna) << IWM_RATE_MCS_ANT_POS) |
-                                       RATE_MCS_HT_MSK | 7U);
+                                       RATE_MCS_HT_MSK | (mimo2 ? 15U : 7U));
         } else {
             tx->rate_n_flags = htole32((uint32_t(awdlAntenna) << IWM_RATE_MCS_ANT_POS) |
                                        iwl_mvm_mac80211_idx_to_hwrate(awdlRateIndex));
@@ -2254,7 +2261,8 @@ iwm_awdl_tx_setup(struct iwm_softc *sc, uint32_t macIdAndColor)
     cmd.mac_id_n_color = htole32(macIdAndColor);
     cmd.tfd_queue_msk = htole32(1U << kIwmAwdlTxQueue);
     cmd.tid_disable_tx = htole16(0xffff);
-    cmd.station_flags = htole32(IWM_STA_FLG_FAT_EN_20MHZ | IWM_STA_FLG_MIMO_EN_SISO);
+    cmd.station_flags = htole32(IWM_STA_FLG_FAT_EN_20MHZ |
+        (awdlMimo2x2 ? IWM_STA_FLG_MIMO_EN_MIMO2 : IWM_STA_FLG_MIMO_EN_SISO));
     cmd.station_flags_msk = htole32(IWM_STA_FLG_FAT_EN_MSK | IWM_STA_FLG_MIMO_EN_MSK);
     const bool haveStaType = isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_STA_TYPE);
     if (haveStaType)
@@ -2353,7 +2361,8 @@ iwm_awdl_ba_apply(struct iwm_softc *sc)
     cmd.tfd_queue_msk = htole32(1U << kIwmAwdlTxQueue);
     // D11: enable only the AWDL session's TID; the queue's TID in SCD is kAwdlBaTid.
     cmd.tid_disable_tx = htole16(uint16_t(~(1U << kAwdlBaTid)));
-    cmd.station_flags = htole32(IWM_STA_FLG_FAT_EN_20MHZ | IWM_STA_FLG_MIMO_EN_SISO);
+    cmd.station_flags = htole32(IWM_STA_FLG_FAT_EN_20MHZ |
+        (awdlMimo2x2 ? IWM_STA_FLG_MIMO_EN_MIMO2 : IWM_STA_FLG_MIMO_EN_SISO));
     cmd.station_flags_msk = htole32(IWM_STA_FLG_FAT_EN_MSK | IWM_STA_FLG_MIMO_EN_MSK);
     const bool haveStaType = isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_STA_TYPE);
     if (haveStaType)
@@ -2476,7 +2485,11 @@ iwm_awdl_tx_submit(struct iwm_softc *sc, mbuf_t packet, const uint8_t *address)
         IEEE80211_IS_CHAN_2GHZ(&sc->sc_ic.ic_channels[awdlChan]);
     const uint8_t preferred = awdl2GHz && !iwm_coex_is_shared_ant_avail(sc)
         ? sc->non_shared_ant : 0;
-    const uint8_t antenna = ItlAWDL::iwmTxAntenna(iwm_fw_valid_tx_ant(sc), preferred);
+    const uint8_t validAnt = iwm_fw_valid_tx_ant(sc);
+    const bool awdlMimo = awdlMimo2x2 && kind == ItlAWDL::IwmTxFrame::UnicastData &&
+        (validAnt & IWM_ANT_AB) == IWM_ANT_AB;
+    const uint8_t antenna = awdlMimo ? uint8_t(IWM_ANT_AB) :
+        ItlAWDL::iwmTxAntenna(validAnt, preferred);
     unsigned rate = ItlAWDL::iwmTxLegacyMbps(kind);
     if (awdlRate54 && kind == ItlAWDL::IwmTxFrame::UnicastData)
         rate = 54;
@@ -2824,6 +2837,8 @@ iwm_awdl_tx_publish()
     root->setProperty("ITLAWDLIwmBaSeen", awdlBaSeen, 32);
     root->setProperty("ITLAWDLIwmBaStaApplied", awdlBaStaApplied);
     root->setProperty("ITLAWDLIwmBaStaResult", awdlBaStaResult, 32);
+    root->setProperty("ITLAWDLIwmMimo2x2", awdlMimo2x2);
+    root->setProperty("ITLAWDLIwmValidTxAnt", uint32_t(iwm_fw_valid_tx_ant(&com)), 32);
     char baHex[3 * sizeof(awdlBaSample) + 1] = {};
     for (unsigned i = 0; i < awdlBaSampleLen && i < sizeof(awdlBaSample); ++i)
         snprintf(baHex + i * 3, 4, "%02x ", awdlBaSample[i]);
