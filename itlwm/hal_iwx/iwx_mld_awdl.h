@@ -20,6 +20,7 @@
 #include <string.h>
 #include "iwx_mld_mac.h"
 #include "iwx_mld_data.h"
+#include <AWDLLowLatency.hpp>
 
 namespace iwx_mld_awdl {
 
@@ -46,6 +47,8 @@ struct Mac {
     bool present, link, active;
     uint8_t addr[6];
     uint32_t type, filter, cck, ofdm, phy;
+    bool edcaSet;                      // macOS's low-latency settings are in edca, else the defaults
+    ItlAWDL::EdcaClass edca[ItlAWDL::kEdcaClasses];
 };
 
 struct State {
@@ -72,6 +75,8 @@ struct Channel {
 struct OldMac {                        // the parts of MAC_CONTEXT AWDL fills in
     uint32_t id, action, type, filter, cck, ofdm;
     uint8_t addr[6];
+    bool edcaSet;                      // MAC_QOS_FLG_UPDATE_EDCA
+    ItlAWDL::EdcaClass edca[ItlAWDL::kEdcaClasses];
 };
 
 struct OldStation {                    // the parts of ADD_STA AWDL fills in
@@ -125,12 +130,7 @@ static int linkCommand(const State &s, unsigned id, uint32_t action, bool active
         memcpy(cmd.local_addr, m.addr, 6);
     }
     if (action == kModify) {
-        // EDCA defaults (802.11-2016 table 9-137), in the firmware's order: background, best effort, video, voice.
-        // Without them the link gets no chance to send while the Wi-Fi station shares the radio. The FIFO numbers
-        // are IWX_GEN2_EDCA_TX_FIFO_BK to _VO.
-        static const struct { uint16_t cwMin, cwMax; uint8_t aifsn, fifo; uint16_t txop; } edca[4] = {
-            {15, 1023, 7, 1, 0}, {15, 1023, 3, 2, 0}, {7, 15, 2, 3, 94 * 32}, {3, 7, 2, 4, 47 * 32},
-        };
+        // Without EDCA parameters the link gets no chance to send while the Wi-Fi station shares the radio.
         if (active)
             mask |= IWX_MLD_MODIFY_QOS;
         iwx_mld_put32(&cmd.modify_mask, mask);
@@ -139,12 +139,13 @@ static int linkCommand(const State &s, unsigned id, uint32_t action, bool active
         iwx_mld_put32(&cmd.ofdm_rates, m.ofdm);
         iwx_mld_put32(&cmd.slot, channel.band5 ? 1 : 0);
         iwx_mld_put32(&cmd.qos, kQosUpdateEdca | (channel.wide && channel.band5 ? kQosTgn : 0));
-        for (unsigned ac = 0; ac < 4; ++ac) {
-            iwx_mld_put16(&cmd.ac[ac].cw_min, edca[ac].cwMin);
-            iwx_mld_put16(&cmd.ac[ac].cw_max, edca[ac].cwMax);
-            cmd.ac[ac].aifsn = edca[ac].aifsn;
-            cmd.ac[ac].fifos_mask = uint8_t(1U << edca[ac].fifo);
-            iwx_mld_put16(&cmd.ac[ac].edca_txop, edca[ac].txop);
+        for (unsigned ac = 0; ac < ItlAWDL::kEdcaClasses; ++ac) {
+            const ItlAWDL::EdcaClass e = m.edcaSet ? m.edca[ac] : ItlAWDL::edcaDefault(ac);
+            iwx_mld_put16(&cmd.ac[ac].cw_min, e.cwMin);
+            iwx_mld_put16(&cmd.ac[ac].cw_max, e.cwMax);
+            cmd.ac[ac].aifsn = e.aifsn;
+            cmd.ac[ac].fifos_mask = uint8_t(1U << (ac + 1));   // IWX_GEN2_EDCA_TX_FIFO_BK to _VO
+            iwx_mld_put16(&cmd.ac[ac].edca_txop, e.txopUS);
         }
         iwx_mld_put32(&cmd.bi, 100);
         iwx_mld_put32(&cmd.dtim, 100);
@@ -184,6 +185,23 @@ static int activate(State &s, unsigned id, uint32_t phy, const Channel &channel,
     return err;
 }
 
+static inline bool sameEdca(const Mac &m, const OldMac &old)
+{
+    for (unsigned ac = 0; ac < ItlAWDL::kEdcaClasses; ++ac) {
+        const ItlAWDL::EdcaClass a = m.edcaSet ? m.edca[ac] : ItlAWDL::edcaDefault(ac);
+        const ItlAWDL::EdcaClass b = old.edcaSet ? old.edca[ac] : ItlAWDL::edcaDefault(ac);
+        if (a.cwMin != b.cwMin || a.cwMax != b.cwMax || a.aifsn != b.aifsn || a.txopUS != b.txopUS)
+            return false;
+    }
+    return true;
+}
+
+static inline void takeEdca(Mac &m, const OldMac &old)
+{
+    m.edcaSet = old.edcaSet;
+    memcpy(m.edca, old.edca, sizeof(m.edca));
+}
+
 // MAC_CONTEXT for one of AWDL's MACs. `bad` is returned for a command that makes no sense here.
 template<class Send>
 static int macContext(State &s, const OldMac &old, const Channel &channel, int bad, Send &&send)
@@ -201,6 +219,7 @@ static int macContext(State &s, const OldMac &old, const Channel &channel, int b
         fresh.ofdm = old.ofdm;
         fresh.phy = kNoPhy;
         memcpy(fresh.addr, old.addr, 6);
+        takeEdca(fresh, old);
         int err = macCommand(fresh, old.id, kAdd, send);
         if (err)
             return err;
@@ -236,6 +255,7 @@ static int macContext(State &s, const OldMac &old, const Channel &channel, int b
     const bool moved = memcmp(m.addr, old.addr, 6) != 0;
     const bool filterChanged = filter != m.filter;
     const bool ratesChanged = m.cck != old.cck || m.ofdm != old.ofdm;
+    const bool edcaChanged = !sameEdca(m, old);
     const bool wasActive = m.active;
     int err = 0;
     if (moved)
@@ -247,6 +267,7 @@ static int macContext(State &s, const OldMac &old, const Channel &channel, int b
     m.filter = filter;
     m.cck = old.cck;
     m.ofdm = old.ofdm;
+    takeEdca(m, old);
     if (moved || filterChanged) {
         err = macCommand(m, old.id, kModify, send);
         if (err) {
@@ -258,8 +279,14 @@ static int macContext(State &s, const OldMac &old, const Channel &channel, int b
     }
     if (moved && wasActive)
         return activate(s, old.id, m.phy, channel, send);
-    if (ratesChanged && m.active)
-        return linkCommand(s, old.id, kModify, true, IWX_MLD_MODIFY_RATES, channel, send);
+    if ((ratesChanged || edcaChanged) && m.active) {   // an active link's command always carries its EDCA parameters
+        err = linkCommand(s, old.id, kModify, true, ratesChanged ? IWX_MLD_MODIFY_RATES : 0, channel, send);
+        if (err && edcaChanged) {
+            m.edcaSet = before.edcaSet;
+            memcpy(m.edca, before.edca, sizeof(m.edca));
+        }
+        return err;
+    }
     return 0;
 }
 

@@ -12,11 +12,12 @@ using namespace iwx_mld_awdl;
 struct Firmware {
     struct M { bool there = false; uint8_t addr[6] = {}; uint32_t type = 0, filter = 0; } mac[4];
     struct L { bool there = false, active = false; uint32_t mac = 0, phy = kNoPhy, ofdm = 0, cck = 0, qos = 0;
-               uint8_t addr[6] = {}, bssid[6] = {}; } link[4];
+               uint8_t addr[6] = {}, bssid[6] = {}; ItlAWDL::EdcaClass edca[4] = {}; } link[4];
     struct S { bool there = false; uint32_t link = 0, type = 0; uint16_t tids = 0; bool queue = false; uint8_t addr[6] = {}; } sta[16];
     unsigned calls = 0, failAt = 0;
     std::vector<std::string> log;
     static uint32_t g(const void *p) { return iwx_mld_get32(p); }
+    static uint16_t g16(const void *p) { uint16_t v; memcpy(&v, p, 2); return v; }
     int operator()(uint8_t group, uint8_t op, const void *data, uint16_t len) {
         if (++calls == failAt)
             return 5;
@@ -59,7 +60,12 @@ struct Firmware {
                 if (active) { CHECK(phy < 3); CHECK(mask & IWX_MLD_MODIFY_QOS); CHECK(!memcmp(c.local_addr, mac[id].addr, 6)); }
                 l.active = active; l.phy = phy; l.cck = g(&c.cck_rates); l.ofdm = g(&c.ofdm_rates); l.qos = g(&c.qos);
                 memcpy(l.addr, c.local_addr, 6); memcpy(l.bssid, c.ibss_addr, 6);
-                for (unsigned ac = 0; ac < 4; ++ac) CHECK(c.ac[ac].fifos_mask == 1U << (ac + 1));
+                for (unsigned ac = 0; ac < 4; ++ac) {
+                    CHECK(c.ac[ac].fifos_mask == 1U << (ac + 1));
+                    if (mask & IWX_MLD_MODIFY_QOS)
+                        l.edca[ac] = {g16(&c.ac[ac].cw_min), g16(&c.ac[ac].cw_max), c.ac[ac].aifsn,
+                                      g16(&c.ac[ac].edca_txop)};
+                }
             }
             snprintf(name, sizeof(name), "link%u %s", id, action == kAdd ? "add" : action == kRemove ? "remove" :
                      mask & 1 ? (g(&c.active) ? "on" : "off") : "set");
@@ -102,12 +108,24 @@ enum { kBad = 22, kListener = 1, kHandle = 2, kSix = 3 };
 
 static OldMac listener(uint32_t action, uint8_t last = 1)
 {
-    OldMac m = {1, action, kMacTypeListener, 1U | kOldControlAndMgmt | kOldGroup, 0, 0x15, {2, 0, 0, 0, 0, last}};
+    OldMac m = {1, action, kMacTypeListener, 1U | kOldControlAndMgmt | kOldGroup, 0, 0x15, {2, 0, 0, 0, 0, last}, false, {}};
     return m;
 }
-static OldMac handle(uint32_t action) { return OldMac{2, action, 6, 0, 0, 0x15, {2, 0, 0, 0, 0, 2}}; }
-static OldMac six(uint32_t action) { return OldMac{3, action, 6, 1U | kOldControlAndMgmt | kOldGroup, 0x0f, 0x15, {2, 0, 0, 0, 0, 3}}; }
+static OldMac handle(uint32_t action) { return OldMac{2, action, 6, 0, 0, 0x15, {2, 0, 0, 0, 0, 2}, false, {}}; }
+static OldMac six(uint32_t action) { return OldMac{3, action, 6, 1U | kOldControlAndMgmt | kOldGroup, 0x0f, 0x15, {2, 0, 0, 0, 0, 3}, false, {}}; }
 
+static bool sameClass(const ItlAWDL::EdcaClass &a, const ItlAWDL::EdcaClass &b)
+{
+    return a.cwMin == b.cwMin && a.cwMax == b.cwMax && a.aifsn == b.aifsn && a.txopUS == b.txopUS;
+}
+// The listener with macOS's low-latency settings.
+static OldMac lowLatency(uint32_t action, uint32_t word, uint8_t last = 1)
+{
+    OldMac m = listener(action, last);
+    m.edcaSet = true;
+    for (unsigned ac = 0; ac < 4; ++ac) m.edca[ac] = ItlAWDL::edcaFor(word, ac);
+    return m;
+}
 // The state the driver keeps must always be what the firmware holds.
 static void same(const State &s, const Firmware &f)
 {
@@ -116,6 +134,8 @@ static void same(const State &s, const Firmware &f)
         CHECK(s.macs[i].link == f.link[i].there);
         CHECK(s.macs[i].active == f.link[i].active);
         if (s.macs[i].active) CHECK(s.macs[i].phy == f.link[i].phy);
+        for (unsigned ac = 0; s.macs[i].active && ac < 4; ++ac)
+            CHECK(sameClass(f.link[i].edca[ac], s.macs[i].edcaSet ? s.macs[i].edca[ac] : ItlAWDL::edcaDefault(ac)));
     }
     for (unsigned i = 1; i < 16; ++i) {
         CHECK((s.staMac[i] != 0) == f.sta[i].there);
@@ -173,9 +193,26 @@ static int life(State &s, Firmware &f)
     if ((err = phyRestore(s, 1, k149, released, send))) return err;
     CHECK(f.link[1].active && f.link[2].active && f.link[1].bssid[4] == 0x94);
     // The engine repeats its MAC command after a move: nothing is different, so nothing is sent.
-    const unsigned before = f.calls;
+    unsigned before = f.calls;
     if ((err = macContext(s, listener(kModify), k149, kBad, send))) return err;
     CHECK(f.calls == before);
+    // macOS's low-latency settings: one link command, only when they differ, with the link staying up.
+    const uint32_t voice = ItlAWDL::lowLatencyWord(3, 2, 0, 2, 255);
+    if ((err = macContext(s, lowLatency(kModify, voice), k149, kBad, send))) return err;
+    CHECK(f.calls == before + 1 && f.link[1].active && f.link[1].bssid[4] == 0x94);
+    CHECK(sameClass(f.link[1].edca[3], {1, 3, 2, 8160}) && sameClass(f.link[1].edca[1], {15, 1023, 3, 0}));
+    CHECK(sameClass(f.link[2].edca[3], {3, 7, 2, 1504}));     // the handle keeps the defaults
+    if ((err = macContext(s, lowLatency(kModify, voice), k149, kBad, send))) return err;
+    CHECK(f.calls == before + 1);
+    released = 0;                                             // they stay through a channel move
+    if ((err = phyRelease(s, 1, k149, &released, send))) return err;
+    if ((err = phyRestore(s, 1, k149, released, send))) return err;
+    CHECK(sameClass(f.link[1].edca[3], {1, 3, 2, 8160}));
+    before = f.calls;
+    if ((err = macContext(s, lowLatency(kModify, ItlAWDL::kLowLatencySet), k149, kBad, send))) return err;
+    CHECK(f.calls == before + 1 && sameClass(f.link[1].edca[3], {3, 7, 2, 1504}));
+    if ((err = macContext(s, listener(kModify), k149, kBad, send))) return err;
+    CHECK(f.calls == before + 1);                             // the defaults, spelled out or not, are the same
     // macOS's own address replaces the first one.
     if ((err = macContext(s, listener(kModify, 9), k149, kBad, send))) return err;
     CHECK(f.mac[1].addr[5] == 9 && f.link[1].addr[5] == 9 && f.link[1].active);

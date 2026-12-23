@@ -42,6 +42,7 @@ static bool awdlCoexAddrKnown=true,awdlCoexBaFilterOff=false,awdlCoexBaTxEnabled
 // -itlslotdiag is off in this harness; the MAC command only notes filter changes when it is on.
 static bool iwx_mld_api(const iwx_softc*){return false;}
 static bool awdlSlotDiag=false; static struct { void noteEvent(uint64_t,char,uint8_t){} } awdlSlotDiagState;
+static uint32_t awdlLowLatencySent,awdlLowLatencyBad,awdlLowLatencyErrors;static uint32_t awdlLowLatencyWanted(){return 0;}   // tests/awdl_low_latency.py
 static uint32_t awdlCoexToken=1;static unsigned awdlCoexFilter=3;
 static uint8_t awdlCoexAddr[6]={2,1,2,3,4,6},etherbroadcastaddr[6]={255,255,255,255,255,255};
 static ieee80211_channel own;static ieee80211_channel *awdlCoexOwnChan=&own;
@@ -56,6 +57,7 @@ static inline uint32_t iwx_reciprocal(uint32_t v){return v?0xffffffffU/v:0;}
 static bool controlWantedFlag=false,awdlCoexControlRxRestorePending=false;
 static uint64_t controlDeadline=0;
 static bool awdlControlReceiveProbeWanted(iwx_softc*,uint64_t now){return controlWantedFlag&&now<controlDeadline;}
+static void awdlLowLatencyFill(iwx_mac_ctx_cmd*,uint32_t word){assert(!word);}
 class ItlIwx {public:int awdlCoexMacSend(iwx_softc*,uint32_t);int baselineMacSend(iwx_softc*,uint32_t);void runFilterChange(iwx_softc*,bool,bool);int iwx_send_cmd_pdu(iwx_softc *s,int id,int flags,unsigned size,void *cmd){assert(id==IWX_MAC_CONTEXT_CMD && !flags && size==sizeof(iwx_mac_ctx_cmd));submitted=*static_cast<iwx_mac_ctx_cmd*>(cmd);if(injected==2)++s->sc_generation;if(injected==3)++awdlCoexToken;return injected==1?5:0;}};
 '''+helper+method+oldmethod+caller+r'''
 int main(){

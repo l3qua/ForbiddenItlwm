@@ -163,6 +163,7 @@ extern bool itlAWDLDefaults();
 #include <AWDLDroppedSessions.hpp>
 #include <AWDLRealTime.hpp>
 #include <AWDLTidFlows.hpp>
+#include <AWDLLowLatency.hpp>
 #include <AWDLTimeline.hpp>
 #include <FirmwareStart.hpp>
 #include <kern/clock.h>
@@ -7484,6 +7485,53 @@ static bool awdlRealTimePeer(const uint8_t *peer)
 {
     return !awdlNoRealTime && awdlRealTimePeers.contains(peer);
 }
+// macOS's low-latency settings (setLLW_PARAMS): kept per peer from its requests, handed to the coex task in one word,
+// and put on the listener's MAC context there. -itlawdlnortprio turns this off too.
+static ItlAWDL::LowLatencyPeers awdlLowLatencyPeers;
+static volatile uint32_t awdlLowLatencyWord;
+static uint32_t awdlLowLatencySent;            // the word on the listener
+static volatile uint32_t awdlLowLatencyBad;    // one the firmware refused or restarted on
+static uint32_t awdlLowLatencySets, awdlLowLatencyRefused, awdlLowLatencyCommands, awdlLowLatencyErrors;
+bool itlAWDLSetLowLatency(const uint8_t *params, size_t length)
+{
+    const auto result = awdlLowLatencyPeers.apply(params, length);
+    if (result == ItlAWDL::LowLatencyPeers::Refused)
+        ++awdlLowLatencyRefused;
+    if (result != ItlAWDL::LowLatencyPeers::Applied)
+        return false;
+    ++awdlLowLatencySets;
+    __atomic_store_n(&awdlLowLatencyBad, 0U, __ATOMIC_RELEASE);   // one more try for each request of macOS's
+    __atomic_store_n(&awdlLowLatencyWord, awdlLowLatencyPeers.word(), __ATOMIC_RELEASE);
+    return true;
+}
+void itlAWDLLowLatencyClear()
+{
+    awdlLowLatencyPeers.clear();
+    if (__atomic_load_n(&awdlLowLatencyWord, __ATOMIC_ACQUIRE))
+        __atomic_store_n(&awdlLowLatencyWord, ItlAWDL::kLowLatencySet, __ATOMIC_RELEASE);
+}
+// Settings the firmware didn't take aren't sent again, or a listener set up after a restart could cause the next one:
+// the last ones it did take stay.
+static uint32_t awdlLowLatencyWanted()
+{
+    const uint32_t word = awdlNoRealTime ? 0 : __atomic_load_n(&awdlLowLatencyWord, __ATOMIC_ACQUIRE);
+    return word && word == __atomic_load_n(&awdlLowLatencyBad, __ATOMIC_ACQUIRE) ? awdlLowLatencySent : word;
+}
+// The listener's EDCA parameters: none until macOS sets some, as before.
+static void awdlLowLatencyFill(struct iwx_mac_ctx_cmd *mac, uint32_t word)
+{
+    if (!word)
+        return;
+    for (unsigned ac = 0; ac < ItlAWDL::kEdcaClasses; ++ac) {
+        const ItlAWDL::EdcaClass e = ItlAWDL::edcaFor(word, ac);
+        mac->ac[ac].cw_min = htole16(e.cwMin);
+        mac->ac[ac].cw_max = htole16(e.cwMax);
+        mac->ac[ac].aifsn = e.aifsn;
+        mac->ac[ac].fifos_mask = uint8_t(1U << (IWX_GEN2_EDCA_TX_FIFO_BK + ac));
+        mac->ac[ac].edca_txop = htole16(e.txopUS);
+    }
+    mac->qos_flags |= htole32(IWX_MAC_QOS_FLG_UPDATE_EDCA);
+}
 // Unicast data frames to this Mac by TID, the last entry for frames without one: what the listener received, before
 // any check. Universal Control's peer opens a receive session on TID 1 (#120) and Continuity Camera's video uses 7.
 static uint32_t awdlCoexDataRxTid[9];
@@ -9025,6 +9073,21 @@ static void awdlCoexPublish()
                          awdlRealTimeEnds, awdlRealTimeOther, last >> 24, last ? (last >> 16 & 1 ? "start" : "end") : "-",
                          last >> 8 & 0xff, last & 0xff, awdlRealTimeGateOpen);
                 root->setProperty("ITLAWDLRealTime", rt);
+                {
+                    // macOS's low-latency settings: what it wants, whether the listener has it, and the counts
+                    const uint32_t word = awdlNoRealTime ? 0 : __atomic_load_n(&awdlLowLatencyWord, __ATOMIC_ACQUIRE);
+                    const unsigned ac = word >> 28 & 3;
+                    const ItlAWDL::EdcaClass e = ItlAWDL::edcaFor(word, ac);
+                    static const char *const classes[4] = {"background", "best effort", "video", "voice"};
+                    int at = snprintf(rt, sizeof(rt), "%s", awdlNoRealTime ? "off" : !word ? "not set" : "defaults");
+                    if (word & ItlAWDL::kLowLatencyOn)
+                        at = snprintf(rt, sizeof(rt), "%s aifsn %u cw %u-%u txop %u us", classes[ac], e.aifsn, e.cwMin,
+                                      e.cwMax, e.txopUS);
+                    snprintf(rt + at, sizeof(rt) - at, "; peers %u; on the radio %s; sets %u, refused %u, commands %u, "
+                             "errors %u", awdlLowLatencyPeers.peers(), word == awdlLowLatencySent ? "yes" : "no",
+                             awdlLowLatencySets, awdlLowLatencyRefused, awdlLowLatencyCommands, awdlLowLatencyErrors);
+                    root->setProperty("ITLAWDLLowLatency", rt);
+                }
                 const uint32_t (&t)[9] = awdlCoexDataRxTid;
                 snprintf(rt, sizeof(rt), "0:%u 1:%u 2:%u 3:%u 4:%u 5:%u 6:%u 7:%u none:%u",
                          t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8]);
@@ -12987,6 +13050,12 @@ awdlCoexBaHandle(struct iwx_softc *sc)
         if (!stillOurs())
             return;
     }
+    if (awdlLowLatencyWanted() != awdlLowLatencySent) {   // macOS changed its low-latency settings
+        ++awdlLowLatencyCommands;
+        (void)awdlCoexMacSend(sc, IWX_FW_CTXT_ACTION_MODIFY);
+        if (!stillOurs())
+            return;
+    }
     // ---- Send BA (only with -itlawdlcoexbatx). The further slots first (-itlawdlmultipeer), then slot 0's peer.
     if (!awdlCoexBaTxEnabled)
         return;
@@ -16178,6 +16247,10 @@ awdlMldCommand(struct iwx_softc *sc, uint32_t id, uint32_t flags, uint16_t lengt
         old.cck = le32toh(mac->cck_rates);
         old.ofdm = le32toh(mac->ofdm_rates);
         IEEE80211_ADDR_COPY(old.addr, mac->node_addr);
+        old.edcaSet = le32toh(mac->qos_flags) & IWX_MAC_QOS_FLG_UPDATE_EDCA;
+        for (unsigned ac = 0; old.edcaSet && ac < ItlAWDL::kEdcaClasses; ++ac)
+            old.edca[ac] = {le16toh(mac->ac[ac].cw_min), le16toh(mac->ac[ac].cw_max), mac->ac[ac].aifsn,
+                            le16toh(mac->ac[ac].edca_txop)};
         const uint32_t phy = old.id < iwx_mld_awdl::kMacs && awdlMld.macs[old.id].active ? awdlMld.macs[old.id].phy :
             old.id == kAwdlSchedCh6MacId ? uint32_t(kAwdlSchedCh6PhyId) : uint32_t(kAwdlCoexPhyId);
         err = iwx_mld_awdl::macContext(awdlMld, old, awdlMldChannel(sc, phy), EINVAL, send);
@@ -21809,6 +21882,8 @@ awdlCoexMacSend(struct iwx_softc *sc, uint32_t action)
     mac.id_and_color = htole32(IWX_FW_CMD_ID_AND_COLOR(kAwdlCoexMacId, 0));
     mac.action = htole32(action);
     bool promiscWanted = false;
+    const uint32_t lowLatency = action != IWX_FW_CTXT_ACTION_REMOVE ? awdlLowLatencyWanted() : 0;
+    awdlLowLatencyFill(&mac, lowLatency);
     const bool sameChannelProbe = action != IWX_FW_CTXT_ACTION_REMOVE &&
         awdlCoexSameChannelProbeWanted(sc, awdlUptimeUS());
     if (sameChannelProbe)
@@ -21860,9 +21935,14 @@ awdlCoexMacSend(struct iwx_softc *sc, uint32_t action)
     const uint32_t macTok = awdlCoexToken;
     const int macGen = sc->sc_generation;
     const int result = iwx_send_cmd_pdu(sc, IWX_MAC_CONTEXT_CMD, 0, sizeof(mac), &mac);
+    if (lowLatency && lowLatency != awdlLowLatencySent && (result || macGen != sc->sc_generation)) {
+        ++awdlLowLatencyErrors;
+        __atomic_store_n(&awdlLowLatencyBad, lowLatency, __ATOMIC_RELEASE);
+    }
     if (macGen != sc->sc_generation)
         return result;
     if (!result && macTok == awdlCoexToken) {
+        awdlLowLatencySent = lowLatency;
         if (!sameChannelProbe)
             awdlCoexSameChannelProbe.restorePending = false;
         awdlCoexSameChannelProbe.noteApplied(promiscWanted && sameChannelProbe, awdlUptimeUS());
