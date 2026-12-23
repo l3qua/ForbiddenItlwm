@@ -140,7 +140,7 @@ int main() {
         assert(memcmp(j.key, p.data() + 0x50, keyLength) == 0);
     }
 
-    // Only an RSNXE (244) with the H2E bit lets -itlwmwpa3 show macOS the SAE AKM.
+    // Only an RSNXE (244) with the H2E bit lets the driver show macOS the SAE AKM.
     {
         const uint8_t ssid[] = {0, 3, 'n', 'e', 't'};
         std::vector<uint8_t> ies(ssid, ssid + sizeof(ssid));

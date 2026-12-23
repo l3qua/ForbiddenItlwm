@@ -1118,8 +1118,8 @@ ieee80211_match_bss(struct ieee80211com *ic, struct ieee80211_node *ni,
                 fail |= IEEE80211_NODE_ASSOCFAIL_WPA_PROTO;
         }
         /*
-         * A network reachable only through SAE is unusable unless the
-         * -itlwmwpa3 flag, MFP and SAE key material are all in place.
+         * A network reachable only through SAE is unusable unless WPA3
+         * is on and MFP and the SAE key material are in place.
          */
         if ((ni->ni_rsnakms & ic->ic_rsnakms) == IEEE80211_AKM_SAE &&
             !ieee80211_node_allow_wpa3(ic, ni))
@@ -1711,8 +1711,8 @@ ieee80211_choose_rsnparams(struct ieee80211com *ic)
 }
 
 /*
- * WPA3-Personal is only used when the caller opted in with the -itlwmwpa3
- * boot argument, the AP advertises SAE with mandatory PMF, and we have the
+ * WPA3-Personal is only used when it's on (off with -itlwmnowpa3), the AP
+ * advertises SAE with mandatory PMF, and we have the
  * material needed to derive the PWE (password token for H2E, password for
  * the legacy method).
  */

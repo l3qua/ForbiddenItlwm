@@ -24906,7 +24906,10 @@ iwx_set_key(struct ieee80211com *ic, struct ieee80211_node *ni,
         iwx_mld_put_le32(&mld.u.add.key_id, k->k_id);
         iwx_mld_put_le32(&mld.u.add.key_flags,
             IWX_MLD_KEY_CIPHER_CCMP |
-            ((k->k_flags & IEEE80211_KEY_GROUP) ? IWX_MLD_KEY_MCAST : 0));
+            ((k->k_flags & IEEE80211_KEY_GROUP) ? IWX_MLD_KEY_MCAST : 0) |
+            // Only the pairwise key also protects management frames (iwl_mvm_get_sec_flags).
+            (!(k->k_flags & IEEE80211_KEY_GROUP) && ni && (ni->ni_flags & IEEE80211_NODE_MFP) ?
+             IWX_MLD_KEY_MFP : 0));
         memcpy(mld.u.add.key, k->k_key, 16);
         iwx_mld_put_le64(&mld.u.add.rx_seq, 0);
         iwx_mld_put_le64(&mld.u.add.tx_seq, k->k_tsc);
@@ -24933,7 +24936,7 @@ iwx_set_key(struct ieee80211com *ic, struct ieee80211_node *ni,
         cmd.common.key_flags |= htole16(IWX_STA_KEY_MULTICAST);
     } else
         cmd.common.key_offset = 0;
-    // With management frame protection (WPA3, or PMF on WPA2 with -itlwmwpa3) the firmware must know
+    // With management frame protection (WPA3, or PMF on WPA2) the firmware must know
     // the key also protects management frames, as iwlwifi marks every key of an MFP station
     // (iwl_mvm_send_sta_key: STA_KEY_MFP when sta->mfp). Without it the firmware doesn't handle
     // protected deauth, disassoc and robust action frames with this key.
@@ -24968,7 +24971,9 @@ iwx_delete_key(struct ieee80211com *ic, struct ieee80211_node *ni,
         iwx_mld_put_le32(&mld.u.remove.key_id, k->k_id);
         iwx_mld_put_le32(&mld.u.remove.key_flags,
             IWX_MLD_KEY_CIPHER_CCMP |
-            ((k->k_flags & IEEE80211_KEY_GROUP) ? IWX_MLD_KEY_MCAST : 0));
+            ((k->k_flags & IEEE80211_KEY_GROUP) ? IWX_MLD_KEY_MCAST : 0) |
+            (!(k->k_flags & IEEE80211_KEY_GROUP) && ni && (ni->ni_flags & IEEE80211_NODE_MFP) ?
+             IWX_MLD_KEY_MFP : 0));
         hcmd.id = IWX_WIDE_ID(IWX_MLD_DATA_PATH_GROUP, IWX_MLD_SEC_KEY);
         hcmd.flags = IWX_CMD_ASYNC | IWX_CMD_MLD_KEY_TRACKED;
         hcmd.handler_status = IWX_MLD_KEY_SLOT_REMOVE;
@@ -29765,12 +29770,18 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         int dummy;
         mccProbe = PE_parse_boot_argn("-itlmccprobe", &dummy, sizeof(dummy));
         /*
-         * WPA3-Personal (SAE) is opt-in: it changes the RSN IE we advertise
-         * (MFP capability and the RSNXE element) and switches the handshake
-         * to the SAE commit/confirm exchange.  Without -itlwmwpa3 SAE is
-         * disabled and WPA2 joins behave exactly as before.
+         * WPA3-Personal (SAE) changes the RSN IE we advertise (MFP
+         * capability and the RSNXE element) and switches the handshake to
+         * the SAE commit/confirm exchange.  It's on by default where macOS
+         * joins through WCL (Tahoe and Sequoia), as on a real Mac;
+         * -itlwmnowpa3 turns it off and WPA2 joins then behave as without it.
+         * The Sonoma and Ventura builds have no SAE join, so it stays off.
          */
+#ifdef AIRPORT_WCL
+        ic->ic_wpa3 = !PE_parse_boot_argn("-itlwmnowpa3", &dummy, sizeof(dummy));
+#else
         ic->ic_wpa3 = PE_parse_boot_argn("-itlwmwpa3", &dummy, sizeof(dummy));
+#endif
         timeout_set(&mccProbeTimer, mccProbeTimeout, sc);
         timeout_set(&rfkillPollTimer, rfkillPollTimeout, sc);
         rfkillReportPower = PE_parse_boot_argn("-itlwmrfkillpower", &dummy, sizeof(dummy));

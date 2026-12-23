@@ -4732,7 +4732,7 @@ getCARD_CAPABILITIES(OSObject *object,
         (1 << APPLE80211_CAP_AES_CCM) | (1 << APPLE80211_CAP_TKIP) : 0;
     cd->capabilities[1] &= ~(1 << (APPLE80211_CAP_WPA1 - 8));
     cd->capabilities[5] = 0x40; // Scan completion events.
-    /* Advertise SAE only with -itlwmwpa3; Apple80211Associate2 filters SAE on MFP + SAE bits. */
+    /* Advertise SAE unless -itlwmnowpa3 is set; Apple80211Associate2 filters SAE on MFP + SAE bits. */
     if (fHalService->get80211Controller()->ic_wpa3) {
         cd->capabilities[6] |= 0x01;
         /* WCL requires capability byte 9 bit 3 for SAE; airportd rejects otherwise. */

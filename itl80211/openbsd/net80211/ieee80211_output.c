@@ -1583,8 +1583,8 @@ ieee80211_get_auth(struct ieee80211com *ic, struct ieee80211_node *ni,
 
 	/*
 	 * SAE auth frames replace the open/shared sequence with a commit
-	 * then a confirm.  Nothing here runs unless the -itlwmwpa3 boot
-	 * argument turned WPA3 on for this interface.
+	 * then a confirm.  Nothing here runs unless WPA3 is on
+	 * for this interface (off with -itlwmnowpa3).
 	 */
 	if (ieee80211_node_allow_wpa3(ic, ni) && status == IEEE80211_STATUS_SUCCESS) {
 		if (!ic->ic_sae_pwe_valid ||
