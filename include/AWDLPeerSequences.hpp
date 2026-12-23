@@ -9,7 +9,9 @@
 #pragma once
 #include <stdint.h>
 #include <string.h>
+#include <AWDLElection.hpp>
 #include <AWDLPeerCache.hpp>
+#include <AWDLPeerSchedule.hpp>
 
 namespace ItlAWDL {
 
@@ -66,7 +68,32 @@ struct PeerSequences {
         }
         return last && test(last->seq);   // already false when it was heard within nearbyUS
     }
+
+    // Whether a device other than `but`, heard within withinUS, has `channel` in `entry` of its sequence.
+    bool otherOn(const uint8_t *but, uint64_t nowUS, uint64_t withinUS, unsigned entry, uint8_t channel) const {
+        for (const Entry &e : entries)
+            if (e.used && age(e, nowUS) < withinUS && e.seq[entry % 16] == channel && (!but || memcmp(e.addr, but, 6)))
+                return true;
+        return false;
+    }
 };
+
+// Whether a sync frame sent at `nowUS` would find every known device nearby tuned to another channel, so it should
+// wait for one of them. Apple's peer code judges a peer by the average signal of its action frames and drops it after
+// 12 s below its edge (-65 dBm). An iPhone whose Wi-Fi is on 153 or 157 stays in the same 80 MHz block as 149, where a
+// frame on 149 probably still reaches it, only much weaker. On 2026-12-12 an iPhone read the Mac at -46 dBm during a
+// transfer and at -63 to -70 while idle, when two thirds of the listener's time was in entries the iPhone spent on
+// its Wi-Fi channel, and it dropped the Mac in the middle of a send. `peer` is the followed peer's schedule; the other
+// devices share the cluster's clock. Never holds when the peer's timing isn't known, when it is never on our channel,
+// or for longer than about one sequence (1.049 s).
+constexpr uint64_t kSyncAwayMaxUS = 1000000;
+constexpr uint64_t kSyncNearbyUS = 10000000;
+inline bool syncFindsNobody(const PeerSchedule &peer, const uint8_t *peerAddr, const PeerSequences &nearby,
+                            const Clock &cluster, uint64_t nowUS, uint64_t sinceSyncUS) {
+    if (sinceSyncUS >= kSyncAwayMaxUS || !cluster.eawUS || !peer.presentEntries() || !peer.shouldPause(nowUS))
+        return false;
+    return !nearby.otherOn(peerAddr, nowUS, kSyncNearbyUS, clockEawAt(cluster, nowUS, nullptr), peer.ourChannel);
+}
 
 // The peer macOS is talking to: from `peers`, the ones unicast data went to or came from lately. The first peer with a
 // station (`first`, or null) while it is among them, else the one with the newest data; `first` again when there is no

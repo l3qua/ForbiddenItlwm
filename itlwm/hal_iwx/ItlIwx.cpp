@@ -10654,8 +10654,13 @@ awdlCoexTxTask(void *arg)
                 umiKind = 3;
         }
         const bool miDueNow = awdlMiDue(taskNowUS) && sinceSync >= 2000;   // the MI at once
+        // Not while every device nearby is on another channel: heard from there, it only lowers the average signal
+        // they judge us by (syncFindsNobody). The keepalive's switch turns this off too.
+        const bool syncAway = awdlSchedKeepalive && awdlCoexData && awdlCoexScheduleCurrent() &&
+            ItlAWDL::syncFindsNobody(awdlCoexPeerSchedule, awdlCoexSchedPeer, awdlPeerSequences, awdlSchedPlanClockNow,
+                                     taskNowUS, sinceSync);
         const bool syncDue = !awdlCoexData || awTimed || umiKind || miDueNow ||
-            sinceSync >= (coexDataActive ? 100000ULL : ItlAWDL::kSyncIdleIntervalUS);
+            (!syncAway && sinceSync >= (coexDataActive ? 100000ULL : ItlAWDL::kSyncIdleIntervalUS));
         bool syncHold = false;
         if (awdlSyncFirst && awdlCoexTxStaAdded && !awdlCoexInFlight && !awdlCoexTxHalted && !awdlStopping &&
             awdlCoexAdded && taskNowUS >= awdlCoexTxPauseUntilUS && syncDue && awdlCoexQueue >= 0 &&

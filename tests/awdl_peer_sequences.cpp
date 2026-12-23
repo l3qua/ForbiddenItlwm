@@ -106,6 +106,97 @@ int main() {
         assert(!memcmp(talkingPeer(p, 0, idle), idle, 6)), ++cases;      // nobody has: as before
         assert(!talkingPeer(p, 0, nullptr)), ++cases;
     }
+    {   // Sync frames wait while every device nearby is on another channel. The iPhone of 2026-12-12: Idle, its Wi-Fi
+        // on 157, with the listener on 149 in every entry but 6 (the AW extension takes the 0 entries).
+        const uint8_t idle[16] = {149, 149, 149, 0, 0, 0, 0, 0, 6, 149, 149, 0, 0, 0, 0, 0};
+        const uint8_t quiet[16] = {157, 157, 149, 0, 0, 0, 0, 157, 6, 157, 149, 157, 0, 0, 0, 157};   // Infra Priority
+        const uint8_t bulk[16] = {149, 149, 149, 149, 149, 149, 157, 157, 6, 149, 149, 149, 149, 149, 157, 157};
+        const uint64_t E = 65536;
+        const Clock cluster{100 * E, 99, E};   // entry 100 starts at 100 E
+        // The peer's schedule as its sync frame sets it, heard in the middle of entry `eaw`.
+        const auto hear = [&](PeerSchedule &p, const uint8_t *seq, uint32_t eaw) {
+            PeerSyncInfo i{};
+            i.awPeriodTU = 16, i.awCounter = uint16_t(eaw * 4 + 2), i.downCounterTU = 32;
+            memcpy(i.channels, seq, 16);
+            p.note(i, uint64_t(eaw) * E + E / 2, 149);
+        };
+        PeerSchedule p{};
+        p.assumeZero = true;
+        PeerSequences none;
+        // A minute of idle sending, every 45 ms where the listener is: what the iPhone's average (1/8 of each new
+        // frame) is over that minute, if a frame it hears from 157 reads 29 dB weaker. Without the wait it is where the
+        // iPhone's log had it (-63 to -70), under the -65 edge; with it every frame is heard on 149.
+        struct Run { unsigned there, away; double mean; uint64_t gapUS; };
+        const auto minute = [&](const uint8_t *seq, bool wait) {
+            Run r{0, 0, 0, 0};
+            double average = -46;
+            uint64_t lastUS = 1600 * E;
+            for (uint64_t t = 1600 * E; t < 2512 * E; t += 1000) {
+                const uint32_t eaw = uint32_t(t / E);
+                if (t % E < 1000)
+                    hear(p, seq, eaw - 1);
+                if (eaw % 16 == 8 || t - lastUS < 45000 || (wait && syncFindsNobody(p, a, none, cluster, t, t - lastUS)))
+                    continue;
+                const bool there = seq[eaw % 16] == 149;
+                ++(there ? r.there : r.away);
+                average += ((there ? -46 : -75) - average) / 8;
+                r.mean += average;
+                if (t - lastUS > r.gapUS)
+                    r.gapUS = t - lastUS;
+                lastUS = t;
+            }
+            r.mean /= r.there + r.away;
+            return r;
+        };
+        const Run before = minute(idle, false), after = minute(idle, true);
+        assert(before.away > 2 * before.there && before.mean < -65 && before.mean > -70), ++cases;
+        assert(!after.away && after.there >= before.there && after.mean > -47), ++cases;
+        assert(after.gapUS < 600000), ++cases;
+        // Two entries a sequence: still two or more sync frames a second, none of them while it is away.
+        const Run rare = minute(quiet, true);
+        assert(!rare.away && rare.there >= 2 * 57 && rare.gapUS < 600000), ++cases;
+        // In a transfer: only the four entries on its Wi-Fi channel are left out.
+        const Run busy = minute(bulk, true);
+        assert(!busy.away && busy.there > 57 * 11), ++cases;
+
+        hear(p, idle, 3200);   // entry 0 of a sequence
+        const auto at = [&](unsigned entry) { return (3200 + uint64_t(entry)) * E + E / 2; };
+        const uint64_t since = 45000;
+        assert(!syncFindsNobody(p, a, none, cluster, at(1), since) && syncFindsNobody(p, a, none, cluster, at(4), since)), ++cases;
+        // The last 3 ms before it leaves count as away: the frame would reach the air too late.
+        assert(syncFindsNobody(p, a, none, cluster, 3203 * E - 2000, since)), ++cases;
+        assert(!syncFindsNobody(p, a, none, cluster, 3203 * E - 4000, since)), ++cases;
+        // Never longer than about a sequence.
+        assert(syncFindsNobody(p, a, none, cluster, at(4), kSyncAwayMaxUS - 1) &&
+               !syncFindsNobody(p, a, none, cluster, at(4), kSyncAwayMaxUS)), ++cases;
+        // Another device that is there gets its frame. Its own entry in the table doesn't count as another device.
+        PeerSequences near;
+        near.note(a, bulk, at(4));
+        assert(syncFindsNobody(p, a, near, cluster, at(4), since)), ++cases;
+        near.note(b, bulk, at(4));
+        assert(!syncFindsNobody(p, a, near, cluster, at(4), since)), ++cases;
+        assert(!syncFindsNobody(p, a, near, cluster, at(5), since)), ++cases;   // its last entry before it leaves too
+        assert(syncFindsNobody(p, a, near, cluster, at(6), since)), ++cases;    // neither is
+        assert(!syncFindsNobody(p, nullptr, near, cluster, at(4), since)), ++cases;
+        near.entries[1].heardUS = at(4) - kSyncNearbyUS;                         // and that one left
+        assert(syncFindsNobody(p, a, near, cluster, at(4), since)), ++cases;
+        near.entries[1].heardUS += 1;
+        assert(!syncFindsNobody(p, a, near, cluster, at(4), since)), ++cases;
+        // Nothing is held on a guess: no cluster clock, a peer not heard for 2 s, a schedule its frames contradict,
+        // or a peer whose sequence never names this channel.
+        assert(!syncFindsNobody(p, a, none, Clock{0, 0, 0}, at(4), since)), ++cases;
+        assert(!syncFindsNobody(p, a, none, cluster, at(4 + 32), since)), ++cases;
+        p.refuted = true;
+        assert(!syncFindsNobody(p, a, none, cluster, at(4), since)), ++cases;
+        p.refuted = false;
+        PeerSchedule other{};
+        other.assumeZero = true;
+        hear(other, only44, 3200);
+        assert(!syncFindsNobody(other, a, none, cluster, at(4), since)), ++cases;
+        assert(!syncFindsNobody(PeerSchedule{}, a, none, cluster, at(4), since)), ++cases;
+        printf("sync frames to an idle iPhone in a minute: %u there, %u away (average %.0f dBm), now %u and %u (%.0f)\n",
+               before.there, before.away, before.mean, after.there, after.away, after.mean);
+    }
     printf("AWDL peer sequences: %u cases passed\n", cases);
     return 0;
 }
