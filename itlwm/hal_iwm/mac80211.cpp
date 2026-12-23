@@ -6230,7 +6230,8 @@ iwm_ba_task(void *arg)
         }
     }
     
-    for (tid = 0; tid < IWM_MAX_TID_COUNT && !err; tid++) {
+    // A receive session's error says nothing about the send sessions. One left unopened here is not asked for again.
+    for (tid = 0; tid < IWM_MAX_TID_COUNT; tid++) {
         if (sc->sc_flags & IWM_FLAG_SHUTDOWN)
             break;
         struct ieee80211_tx_ba *ba = &ni->ni_tx_ba[tid];
